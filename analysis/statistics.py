@@ -139,7 +139,7 @@ def p95_report(values: Sequence[float]) -> dict[str, Any]:
     }
 
 
-# Catalog of article experiments: independent unit vs what summaries currently count.
+# Catalog of benchmark experiments: independent unit vs what summaries currently count.
 EXPERIMENT_UNITS: dict[str, dict[str, Any]] = {
     "lifecycle_decomp": {
         "summary_n_counts": (
@@ -147,7 +147,7 @@ EXPERIMENT_UNITS: dict[str, dict[str, Any]] = {
             "summaries expose n≈30 measured cycles after warmup"
         ),
         "independent_unit": (
-            "Docker deployment (one container). Article multiband design: "
+            "Docker deployment (one container). Multiband experimental design: "
             "8 profiles × ≥5 independent deployments × 30 measured cycles"
         ),
         "default_n_within_unit": 30,
@@ -246,6 +246,6 @@ EXPERIMENT_UNITS: dict[str, dict[str, Any]] = {
         "default_n_independent": 3,
         "pseudoreplication_risk": False,
         "mean_ci_appropriate_on_summary_n": True,
-        "note": "txfix schedule (respect_transmit_expire) is the article-relevant corpus",
+        "note": "txfix schedule (respect_transmit_expire) is the primary evaluation dataset",
     },
 }

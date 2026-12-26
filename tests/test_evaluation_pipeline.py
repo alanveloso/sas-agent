@@ -17,7 +17,7 @@ from scripts.lib import evaluation_pipeline as c
 
 COMMIT = "a" * 40
 IMAGE = "sha256:" + "b" * 64
-TAG = "sas-agent:article"
+TAG = "sas-agent:evaluation"
 
 
 class CampaignTests(unittest.TestCase):

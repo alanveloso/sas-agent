@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Persistence decomposition (article experiment C).
+"""Persistence decomposition benchmark.
 
 SQLite commit / batch / memory; optional Postgres via --with-postgres.
 """
@@ -23,7 +23,7 @@ def main() -> int:
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--with-postgres", action="store_true")
     args = p.parse_args()
-    campaign = args.campaign_id or new_campaign_id("article")
+    campaign = args.campaign_id or new_campaign_id("persistence")
     out = campaign_raw_dir(campaign, "persistence_decomposition")
     modes = ["sqlite_commit", "sqlite_batch", "sqlite_memory"]
     if args.with_postgres:

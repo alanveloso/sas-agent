@@ -1,4 +1,4 @@
-# Article evaluation artifacts
+# Evaluation artifacts
 #
 # raw/        — immutable campaign outputs (CSV/JSON from executors)
 # processed/  — derived tables (optional machine-readable)
@@ -7,4 +7,4 @@
 # manifests/  — per-campaign reproducibility manifests
 #
 # Never write "final", "final2", or "latest" folders here.
-# Use dated campaign ids: 2026-08-01_article-eval/
+# Use dated campaign ids: 2026-08-01_evaluation/

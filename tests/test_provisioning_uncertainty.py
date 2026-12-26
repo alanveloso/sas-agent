@@ -408,7 +408,7 @@ class OfflineCampaignTests(unittest.TestCase):
         self.assertTrue(all(r["missing"] == 20 for r in report["constraint_compliance"]))
         self.assertTrue(all(r["eligible"] == 0 for r in report["paired_effects"]))
 
-    def test_consolidated_csv_tampering_is_rejected_by_p0_02(self):
+    def test_consolidated_csv_tampering_is_rejected_by_provisioning_validation(self):
         self.add_run(1)
         path = self.campaign / "container_concurrency_runs.csv"
         path.write_text(path.read_text().replace("test-1", "changed"))

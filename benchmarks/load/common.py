@@ -581,7 +581,7 @@ def wait_http_200(
     ``attempts`` list), every try is appended as
     ``{start, end, ok, error, sleep_after_sec}`` with monotonic ``perf_counter``
     values. Canonical cold-start CSVs do not require this; it is for
-    complementary fine-grained campaigns.
+    detailed readiness diagnostic campaigns.
     """
     want_attempts = record_attempts or (
         trace is not None and isinstance(trace.get("attempts"), list)

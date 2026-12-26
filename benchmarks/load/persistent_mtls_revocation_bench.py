@@ -2794,7 +2794,7 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out-dir", type=Path, required=True)
-    p.add_argument("--image", default="sas-agent:article")
+    p.add_argument("--image", default="sas-agent:evaluation")
     p.add_argument("--image-id")
     p.add_argument("--repetitions", type=int, default=10)
     p.add_argument("--scenarios", nargs="+", choices=SCENARIOS, default=list(SCENARIOS))

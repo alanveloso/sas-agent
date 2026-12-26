@@ -1,4 +1,4 @@
-"""Read-only uncertainty audit for article experiments (R1.7 / R2.5 / R2.6).
+"""Read-only uncertainty audit for benchmark experiments.
 
 Writes JSON only. Never starts Docker or benchmarks. Does not invent CIs when
 the experimental unit or sample size cannot sustain them.
@@ -173,7 +173,7 @@ def audit_coldstart(campaign_dir: Path) -> dict[str, Any]:
         runs = _read(campaign_dir / "unified_coldstart_runs.csv")
     ok = [r for r in runs if str(r.get("exit_code")) in ("0", "")]
     vals = _nums(ok, "cold_start_total_ms")
-    # Flag pre-P0-04 decompositions if first_ready overwrite markers are absent
+    # Flag cold-start decompositions recorded before the first-ready correction if first_ready overwrite markers are absent
     # from the schema (legacy files lack rsa_last_failed_probe_error).
     legacy_decomp = bool(ok) and "rsa_last_failed_probe_error" not in ok[0]
     return {
@@ -182,8 +182,8 @@ def audit_coldstart(campaign_dir: Path) -> dict[str, Any]:
         "cold_start_total_ms": _assess_series(vals, independent=True),
         "legacy_first_ready_risk": legacy_decomp,
         "legacy_note": (
-            "CSV lacks post-P0-04 readiness columns; do not reuse historical "
-            "internal decompositions without the P0-04 correction"
+            "CSV lacks readiness columns from the corrected first-ready measurement; do not reuse historical "
+            "internal decompositions without the first-ready measurement correction"
             if legacy_decomp else None
         ),
         "recommendation": (
@@ -228,13 +228,13 @@ def audit_concurrency(campaign_dir: Path) -> dict[str, Any]:
             "available": False,
             "reason": (
                 "No calibration campaign with fixed population and measured "
-                "memory/latency under the P1-09 limits is present in artifacts. "
+                "memory/latency under the illustrative provisioning selection limits is present in artifacts. "
                 "Sensitivity of selected K cannot be assessed from current data."
             ),
             "minimal_collection": (
                 "Run container_concurrency with --devices 1500, K∈{1,2,3,5,10,15}, "
                 "5 repeats (calibration), then 5 validation repeats for selected K "
-                "and reference K=15 with a disjoint seed (see P1-09)."
+                "and reference K=15 with a disjoint seed, keeping the provisioning selection limits fixed."
             ),
         },
         "recommendation": (
@@ -261,10 +261,10 @@ def build_report(campaign_id: str | None) -> dict[str, Any]:
             "no_errorbar_ci_figures": True,
         },
         "prior_corrections": {
-            "P0-02": "grant_latency_p95_ms is amortized, not per-Grant p95",
-            "P0-04": "pre-fix cold-start decompositions are not reusable as-is",
-            "P1-07": "fixed_total vs fixed_per_agent must not be pooled",
-            "P1-09": "illustrative limits must not be tuned after seeing calibration",
+            "amortized_grant_latency": "grant_latency_p95_ms is amortized, not per-Grant p95",
+            "first_ready_measurement": "pre-fix cold-start decompositions are not reusable as-is",
+            "population_design": "fixed_total vs fixed_per_agent must not be pooled",
+            "provisioning_selection_limits": "illustrative limits must not be tuned after seeing calibration",
         },
         "audits": {},
     }

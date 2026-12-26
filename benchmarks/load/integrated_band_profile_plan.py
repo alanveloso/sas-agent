@@ -51,7 +51,7 @@ def default_config() -> dict[str, Any]:
         "repeats": 5,
         "conditions": ["selective", "joint"],
         "order": "randomized",
-        "image": "sas-agent:article",
+        "image": "sas-agent:evaluation",
         "base_port": 21000,
         "populations": {"A": 1000, "B": 300, "C": 133},
         "profiles": {

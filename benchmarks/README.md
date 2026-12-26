@@ -29,6 +29,45 @@ Instrumentação de latência: `SAS_TIMING=1` (desligada por padrão na app).
 
 > Prefer `./scripts/evaluate.sh` for the laboratory evaluation workflow. `run_campaign.py` remains a low-level benchkit runner writing under `artifacts/raw/`.
 
+## Imagem Docker de avaliação
+
+A imagem padrão é `sas-agent:evaluation`. `IMAGE_TAG` permite selecionar outra
+imagem no fluxo de avaliação; `SAS_IMAGE` seleciona a imagem usada pelo harness
+WInnForum com `docker-compose.frozen-evaluation.yml`. Os coletores aceitam
+`--image`, e o coletor de recuperação SQLite também aceita `SAS_RECOVERY_IMAGE`.
+A verificação independente do computador aceita `EVALUATION_IMAGE` (com suporte
+à variável anterior `ARTICLE_IMAGE`).
+
+Para reutilizar a imagem histórica local em uma execução futura, verifique
+primeiro o ID e confirme que a tag de destino ainda não aponta para outra imagem:
+
+```bash
+(
+  set -euo pipefail
+  expected=sha256:43923a1c64a3944143eeccf093654af15b54de88e63754774394b42359b42e4e
+  actual=$(docker image inspect --format '{{.Id}}' "$expected")
+  test "$actual" = "$expected"
+  if existing=$(docker image inspect --format '{{.Id}}' sas-agent:evaluation 2>/dev/null); then
+    test "$existing" = "$expected"
+  fi
+  docker tag "$expected" sas-agent:evaluation
+  test "$(docker image inspect --format '{{.Id}}' sas-agent:evaluation)" = "$expected"
+)
+export IMAGE_TAG=sas-agent:evaluation
+```
+
+Esse procedimento adiciona uma tag à mesma imagem local, preservando a tag
+anterior e dispensando reconstrução ou download. Antes de executar a campanha,
+a imagem ainda deve ser aprovada pela auditoria do computador. A comparação
+histórica registra separadamente as tags e os IDs: tags diferentes com o mesmo
+ID indicam a mesma imagem; IDs diferentes indicam imagens distintas. Os
+protocolos congelados continuam exigindo a tag e o ID registrados no congelamento.
+
+Os alvos `make evaluation-smoke` e `make evaluation-run` executam a suíte
+preexistente de `benchmarks/run_campaign.py`, respectivamente com `--smoke` e
+`--allow-dirty`. O pipeline de quatro experimentos e 180 execuções utiliza
+`./scripts/evaluate.sh pipeline`.
+
 ## Pipeline de avaliação experimental
 
 Fluxo independente de `all`. Para uma **nova** campanha autorizada, use a `main`
@@ -38,7 +77,7 @@ fora de `OUT_ROOT`. Não há instalação, build ou emissão automática de cert
 de laboratório. Na raiz do repositório:
 
 ```bash
-export PY="$PWD/.venv/bin/python" IMAGE_TAG=sas-agent:article
+export PY="$PWD/.venv/bin/python" IMAGE_TAG=sas-agent:evaluation
 export CERTS_DIR="$PWD/certs/harness" WAIT_FOR_STABILITY=1
 export OUT_ROOT="$PWD/evidence/runs/evaluation-$(date -u +%Y%m%dT%H%M%SZ)"
 ./scripts/evaluate.sh pipeline plan
@@ -80,21 +119,21 @@ iniciam campanhas; aceitam uma auditoria prévia em `00_host_audit/`.
   `manifest.json` e `checksums.sha256` em `meta/validation/<versão>/`.
   A verificação dos hashes é relativa a `OUT_ROOT`. Não há publicação automática.
 
-## Auditoria do computador experimental (P1-03)
+## Auditoria do computador experimental
 
 Estágios opcionais, fora de `all`. Funcionam também com o ambiente parcialmente
 configurado e não alteram o sistema operacional, os serviços ou os contêineres.
 
 ```bash
 export OUT_ROOT="$PWD/evidence/runs/readiness-polling"
-export IMAGE_TAG=sas-agent:article
+export IMAGE_TAG=sas-agent:evaluation
 ./scripts/evaluate.sh host_audit
 ./scripts/evaluate.sh host_ready
 WAIT_FOR_STABILITY=1 ./scripts/evaluate.sh host_ready
 ```
 
 `host_audit` registra o diagnóstico e compara o ambiente separadamente com as
-campanhas históricas `full_integral` e `complementary`. `host_ready` retorna erro
+campanhas históricas `historical_baseline_20261112` e `historical_baseline_20261113`, lidas dos diretórios originais por meio de `scripts/lib/historical_evidence.py`. `host_ready` retorna erro
 se algum critério obrigatório de admissão falhar. Ambos podem ser executados
 antes ou depois de `freeze`; um protocolo existente em
 `$OUT_ROOT/meta/protocol_frozen.json` é verificado automaticamente.
@@ -108,8 +147,8 @@ Antes disso, a ausência de certificados é registrada como pendência.
 A admissão requer um daemon Docker no computador monitorado, rootful ou rootless.
 A presença dos certificados não substitui a verificação da conexão mTLS.
 
-A porta padrão verificada é a 19717 da P1-02. Use `--target` para selecionar
-outro experimento complementar ou `--port` para indicar portas específicas.
+A porta padrão verificada é a 19717 do experimento de sensibilidade do polling de readiness. Use `--target` para selecionar
+outro experimento ou `--port` para indicar portas específicas.
 A espera verifica a cada 5 segundos, por até 900 segundos, temperatura,
 carga, CPU e atividade de swap; `--timeout` e `--interval` ajustam essa espera.
 O tempo de coleta conta no prazo. Uma leitura concluída após o prazo é registrada
@@ -119,14 +158,14 @@ Cada auditoria cria um subdiretório novo em `$OUT_ROOT/00_host_audit/`,
 preservando os anteriores. As recomendações são manuais. O fluxo histórico
 `preflight` → `freeze` permanece independente.
 
-## Sensibilidade do polling de readiness (P1-02)
+## Sensibilidade do polling de readiness
 
 Estágio opcional, fora de `all`. Em uma árvore limpa, use uma imagem local, a
 porta 19717 livre e um `OUT_ROOT` novo. Mantenha os certificados fora da saída.
 
 ```bash
 export OUT_ROOT="$PWD/evidence/runs/readiness-polling"
-export CERTS_DIR=/path/to/harness/certs IMAGE_TAG=sas-agent:article
+export CERTS_DIR=/path/to/harness/certs IMAGE_TAG=sas-agent:evaluation
 ./scripts/evaluate.sh preflight
 ./scripts/evaluate.sh freeze
 PREPARE_ONLY=1 ./scripts/evaluate.sh readiness_polling_sensitivity
@@ -160,7 +199,7 @@ calibração original e os limites dessa calibração.
 ```bash
 export OUT_ROOT="$PWD/evidence/runs/provisioning-validation"
 export CERTS_DIR=/path/to/harness/certs
-export IMAGE_TAG=sas-agent:article
+export IMAGE_TAG=sas-agent:evaluation
 
 ./scripts/evaluate.sh preflight
 ./scripts/evaluate.sh freeze
@@ -198,7 +237,7 @@ Os perfis sintéticos de C e C' ficam em `benchmarks/integrated_profiles/`.
 ```bash
 export OUT_ROOT="$PWD/evidence/runs/integrated-band-profile"
 export CERTS_DIR=/path/to/harness/certs
-export IMAGE_TAG=sas-agent:article
+export IMAGE_TAG=sas-agent:evaluation
 
 ./scripts/evaluate.sh preflight
 ./scripts/evaluate.sh freeze

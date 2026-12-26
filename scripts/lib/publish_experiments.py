@@ -17,9 +17,21 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 OUT = REPO / "evidence" / "experiments"
-FULL = REPO / "evidence" / "tnsm-2026-12135-full-20261112T200619Z"
-COMP = REPO / "evidence" / "tnsm-2026-12135-complementary-20261113T141440Z"
-HIST = REPO / "evidence" / "2026-12135"
+def _load_historical_evidence():
+    import types
+    path = Path(__file__).resolve().parents[2] / "scripts/lib/historical_evidence.py"
+    module = types.ModuleType("_sas_historical_evidence")
+    module.__file__ = str(path)
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module.__dict__)
+    return module
+
+
+history_compat = _load_historical_evidence()
+BASELINE_20261112 = history_compat.BASELINE_20261112
+BASELINE_20261113 = history_compat.BASELINE_20261113
+FULL = REPO / history_compat.SOURCE_CAMPAIGN_DIRS[BASELINE_20261112]
+COMP = REPO / history_compat.SOURCE_CAMPAIGN_DIRS[BASELINE_20261113]
+HIST = REPO / history_compat.EARLIER_EVIDENCE_DIR
 
 SKIP_SUFFIXES = {".key", ".pem"}
 SKIP_NAME_PARTS = ("harness_certs",)
@@ -95,7 +107,7 @@ def main() -> int:
         OUT / "functional" / "winnforum",
         copied,
         role="winnforum_reexecution",
-        source_id="complementary",
+        source_id=BASELINE_20261113,
     )
     # keep failed attempt as provenance-only (scientific relevance of harness fix)
     copy_tree(
@@ -103,7 +115,7 @@ def main() -> int:
         OUT / "functional" / "winnforum_failed_admin403",
         copied,
         role="winnforum_failed_attempt_provenance",
-        source_id="complementary",
+        source_id=BASELINE_20261113,
     )
     for name in ("isolation", "cert_matrix", "boundary", "robustness"):
         src = FULL / "02_functional" / name
@@ -112,20 +124,20 @@ def main() -> int:
             src = HIST / "functional" / name
             sid = "historical"
         else:
-            sid = "full_integral"
+            sid = BASELINE_20261112
         if src.is_dir():
             copy_tree(src, OUT / "functional" / name, copied, role=name, source_id=sid)
         else:
             exclusions.append({"item": name, "reason": "source missing"})
 
     # ---- lifecycle / coldstart / security(tls) / persistence / factorial ----
-    copy_tree(FULL / "04_lifecycle", OUT / "lifecycle", copied, role="lifecycle", source_id="full_integral")
-    copy_tree(FULL / "03_coldstart", OUT / "coldstart", copied, role="coldstart", source_id="full_integral")
-    copy_tree(FULL / "05_tls", OUT / "security" / "tls_mtls", copied, role="tls_mtls", source_id="full_integral")
+    copy_tree(FULL / "04_lifecycle", OUT / "lifecycle", copied, role="lifecycle", source_id=BASELINE_20261112)
+    copy_tree(FULL / "03_coldstart", OUT / "coldstart", copied, role="coldstart", source_id=BASELINE_20261112)
+    copy_tree(FULL / "05_tls", OUT / "security" / "tls_mtls", copied, role="tls_mtls", source_id=BASELINE_20261112)
     if (FULL / "01_tests").is_dir():
-        copy_tree(FULL / "01_tests", OUT / "security" / "unit_logs", copied, role="security_unit_logs", source_id="full_integral")
-    copy_tree(FULL / "06_persistence", OUT / "persistence", copied, role="persistence", source_id="full_integral")
-    copy_tree(FULL / "07_factorial", OUT / "factorial", copied, role="factorial", source_id="full_integral")
+        copy_tree(FULL / "01_tests", OUT / "security" / "unit_logs", copied, role="security_unit_logs", source_id=BASELINE_20261112)
+    copy_tree(FULL / "06_persistence", OUT / "persistence", copied, role="persistence", source_id=BASELINE_20261112)
+    copy_tree(FULL / "07_factorial", OUT / "factorial", copied, role="factorial", source_id=BASELINE_20261112)
 
     # ---- concurrency ----
     copy_tree(
@@ -133,21 +145,21 @@ def main() -> int:
         OUT / "concurrency" / "processes",
         copied,
         role="process_concurrency",
-        source_id="full_integral",
+        source_id=BASELINE_20261112,
     )
     copy_tree(
         FULL / "08_concurrency" / "containers",
         OUT / "concurrency" / "containers" / "calibration",
         copied,
         role="container_concurrency_calibration",
-        source_id="full_integral",
+        source_id=BASELINE_20261112,
     )
     copy_tree(
         FULL / "08_concurrency" / "per_agent",
         OUT / "concurrency" / "per_agent",
         copied,
         role="container_per_agent",
-        source_id="full_integral",
+        source_id=BASELINE_20261112,
     )
 
     # ---- provisioning ----
@@ -157,14 +169,14 @@ def main() -> int:
         OUT / "provisioning" / "calibration",
         copied,
         role="provisioning_calibration",
-        source_id="full_integral",
+        source_id=BASELINE_20261112,
     )
     copy_tree(
         COMP / "12_provisioning" / "k3_validation",
         OUT / "provisioning" / "validation" / "k3_independent",
         copied,
         role="k3_independent_validation",
-        source_id="complementary",
+        source_id=BASELINE_20261113,
     )
     # Historical independent validation (K=1, K=15) — not replaced by K=3 package
     if (HIST / "concurrency" / "containers" / "validation").is_dir():
@@ -182,7 +194,7 @@ def main() -> int:
             OUT / "provisioning" / "sensitivity" / "k5_illustrative",
             copied,
             role="k5_sensitivity_not_selected_k",
-            source_id="full_integral",
+            source_id=BASELINE_20261112,
         )
 
     # ---- sustained ----
@@ -191,19 +203,19 @@ def main() -> int:
         OUT / "sustained" / "single_agent",
         copied,
         role="sustained_single_agent",
-        source_id="full_integral",
+        source_id=BASELINE_20261112,
     )
     copy_tree(
         COMP / "10_colocated",
         OUT / "sustained" / "colocated",
         copied,
         role="colocated_mixed_operations",
-        source_id="complementary",
+        source_id=BASELINE_20261113,
     )
     exclusions.append(
         {
-            "item": "full_integral/10_colocated",
-            "reason": "lacks mid-window Registration/Grant/Relinquish mix (arrivals_sum=0); replaced by complementary colocated",
+            "item": f"{BASELINE_20261112}/10_colocated",
+            "reason": "lacks mid-window Registration/Grant/Relinquish mix (arrivals_sum=0); replaced by colocated measurements from the 2026-11-13 historical dataset",
         }
     )
     exclusions.append(
@@ -219,12 +231,12 @@ def main() -> int:
         OUT / "recovery" / "sqlite",
         copied,
         role="http_mtls_sqlite_recovery",
-        source_id="full_integral",
+        source_id=BASELINE_20261112,
     )
 
     # ---- meta / host telemetry ----
     (OUT / "meta").mkdir(parents=True, exist_ok=True)
-    for label, root, sid in (("full_integral", FULL, "full_integral"), ("complementary", COMP, "complementary")):
+    for label, root, sid in ((BASELINE_20261112, FULL, BASELINE_20261112), (BASELINE_20261113, COMP, BASELINE_20261113)):
         dest = OUT / "meta" / "campaigns" / label
         dest.mkdir(parents=True, exist_ok=True)
         for name in (
@@ -232,7 +244,7 @@ def main() -> int:
             "image_id.txt",
             "protocol_frozen.json",
             "preflight_host.txt",
-            "preflight_article.txt",  # legacy filename from earlier campaigns
+            history_compat.HISTORICAL_PREFLIGHT_FILE,
             "preflight_snapshot.json",
             "attempts.tsv",
             "inventory.json",
@@ -246,7 +258,7 @@ def main() -> int:
             copy_tree(stages, dest / "stages", copied, role=f"stages_{label}", source_id=sid)
 
     # host telemetry gates (both)
-    for label, root, sid in (("full_integral", FULL, "full_integral"), ("complementary", COMP, "complementary")):
+    for label, root, sid in ((BASELINE_20261112, FULL, BASELINE_20261112), (BASELINE_20261113, COMP, BASELINE_20261113)):
         ht = root / "host_telemetry"
         if ht.is_dir():
             copy_tree(ht, OUT / "meta" / "host_telemetry" / label, copied, role="host_telemetry", source_id=sid)
@@ -256,12 +268,12 @@ def main() -> int:
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "destination": "evidence/experiments",
         "sources": {
-            "full_integral": {
+            BASELINE_20261112: {
                 "path": str(FULL.relative_to(REPO)),
                 "agent_sha": full_sha,
                 "image_id": full_img,
             },
-            "complementary": {
+            BASELINE_20261113: {
                 "path": str(COMP.relative_to(REPO)),
                 "agent_sha": comp_sha,
                 "image_id": comp_img,

@@ -5,14 +5,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARNESS_IMAGE="${HARNESS_IMAGE:-sas-harness}"
 # Optional: pin UUT to a frozen image instead of rebuilding from Dockerfile.
-#   SAS_IMAGE=sas-agent:article SKIP_UUT_BUILD=1 bash run_cbrs_tests.sh
+#   SAS_IMAGE=sas-agent:evaluation SKIP_UUT_BUILD=1 bash run_cbrs_tests.sh
 SAS_IMAGE="${SAS_IMAGE:-}"
 SKIP_UUT_BUILD="${SKIP_UUT_BUILD:-0}"
 TEST_DIR=""
 IMAGE_CONTAINER=""
 COMPOSE=(docker compose -f "$SCRIPT_DIR/docker-compose.yml" -f "$SCRIPT_DIR/docker-compose.host.yml")
-if [[ -n "$SAS_IMAGE" && -f "$SCRIPT_DIR/docker-compose.frozen-article.yml" ]]; then
-  COMPOSE+=(-f "$SCRIPT_DIR/docker-compose.frozen-article.yml")
+if [[ -n "$SAS_IMAGE" && -f "$SCRIPT_DIR/docker-compose.frozen-evaluation.yml" ]]; then
+  COMPOSE+=(-f "$SCRIPT_DIR/docker-compose.frozen-evaluation.yml")
   export SAS_IMAGE
 fi
 
@@ -132,7 +132,7 @@ fi
 log "Executando suítes de regressão CBRS (no container do harness)..."
 
 # Evidence goes to a fresh directory by default so historical
-# benchmarks/data/winnforum_*.log and lifecycle_validation.csv (the article's
+# benchmarks/data/winnforum_*.log and lifecycle_validation.csv (the historical
 # 65-case run) are not overwritten. Override with EVIDENCE_DIR=... if needed.
 if [[ -z "${EVIDENCE_DIR:-}" ]]; then
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"

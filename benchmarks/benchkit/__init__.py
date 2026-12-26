@@ -1,4 +1,4 @@
-"""Article campaign helpers + re-export of load/common utilities."""
+"""Benchmark campaign helpers + re-export of load/common utilities."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from .campaign_io import (  # noqa: E402
     write_json,
 )
 from .schema import (  # noqa: E402
-    ARTICLE_EXPERIMENTS,
+    CORE_BENCHMARK_EXPERIMENTS,
     COMMON_ROW_FIELDS,
     EXPERIMENT_SCRIPTS,
 )
@@ -54,7 +54,7 @@ __all__ = [
     "RAW",
     "REPO_ROOT",
     "TABLES",
-    "ARTICLE_EXPERIMENTS",
+    "CORE_BENCHMARK_EXPERIMENTS",
     "COMMON_ROW_FIELDS",
     "EXPERIMENT_SCRIPTS",
     "campaign_manifest_path",

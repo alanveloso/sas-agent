@@ -38,10 +38,21 @@ from common import (  # noqa: E402
     wait_http_200,
 )
 
-IMAGE = os.environ.get("SAS_RECOVERY_IMAGE", "sas-agent:article")
+def _load_historical_evidence():
+    import types
+    path = ROOT / "scripts/lib/historical_evidence.py"
+    module = types.ModuleType("_sas_historical_evidence")
+    module.__file__ = str(path)
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module.__dict__)
+    return module
+
+
+history_compat = _load_historical_evidence()
+
+IMAGE = os.environ.get("SAS_RECOVERY_IMAGE", "sas-agent:evaluation")
 CERTS_CANDIDATES = [
     Path(os.environ["HARNESS_CERTS_DIR"]) if os.environ.get("HARNESS_CERTS_DIR") else None,
-    ROOT / "evidence/tnsm-2026-12135-controlled-20261111T205011Z/meta/harness_certs",
+    ROOT / history_compat.CONTROLLED_20261111_CERTS,
     ROOT.parent / "src" / "harness" / "certs",
 ]
 

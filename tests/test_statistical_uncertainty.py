@@ -1,4 +1,4 @@
-"""Statistical uncertainty helpers and experiment-unit annotations (P1-11)."""
+"""Statistical uncertainty helpers and experiment-unit annotations."""
 
 from __future__ import annotations
 
@@ -140,7 +140,7 @@ class CatalogAndReportTests(unittest.TestCase):
         report = json.loads(out.read_text())
         self.assertIn("lifecycle_decomp", report["catalog"])
         self.assertTrue(report["figure_conventions"]["no_errorbar_ci_figures"])
-        self.assertIn("P0-02", report["prior_corrections"])
+        self.assertIn("amortized_grant_latency", report["prior_corrections"])
         self.assertEqual(ur.main(["--out", str(out)]), 2)
 
     def test_runs_as_script(self):
@@ -157,13 +157,13 @@ class CatalogAndReportTests(unittest.TestCase):
         report = ur.build_report(None)
         # catalog-only path
         self.assertEqual(report["audits"]["note"], "no campaign CSV loaded; catalog-only report")
-        # empty campaign dir still reports the need for P1-09 collection
+        # empty campaign dir still reports the need for provisioning selection data collection
         tmp = Path(tempfile.mkdtemp(prefix="camp_"))
         (tmp / "dummy").write_text("x", encoding="utf-8")
         # build_report expects artifacts/raw/<id>; call audit directly
         audit = ur.audit_concurrency(tmp)
         self.assertFalse(audit["k_selection_sensitivity"]["available"])
-        self.assertIn("P1-09", audit["k_selection_sensitivity"]["minimal_collection"])
+        self.assertIn("provisioning selection limits", audit["k_selection_sensitivity"]["minimal_collection"])
 
 
 if __name__ == "__main__":
