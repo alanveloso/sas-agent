@@ -336,7 +336,7 @@ def _two_way_anova(runs: list[dict[str, Any]], metric: str) -> dict[str, Any]:
     This treats every cell observation as an independent CRD sample and
     **ignores the randomized-block structure** of the harness (``repeat``).
     Prefer :func:`_blocked_log_contrasts` as the primary inference for factorial
-    provisioning analysis; keep this ANOVA only as a supplementary contrast that explains why
+    provisioning analysis; keep this unblocked ANOVA only as a sensitivity analysis that explains why
     earlier summaries reported a significant interaction.
     """
     cells: dict[tuple[float, int], list[float]] = {}

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path, PurePath
+
 BASELINE_20261112 = "historical_baseline_20261112"
 BASELINE_20261113 = "historical_baseline_20261113"
 
@@ -55,9 +58,64 @@ def campaign_directory(out, campaign: str, collection: str = "campaigns") -> str
     return legacy
 
 
+PUBLISHED_EVIDENCE_DIR = "evidence/experiments"
+PROTECTED_EVIDENCE_DIRS = (
+    EARLIER_EVIDENCE_DIR,
+    PUBLISHED_EVIDENCE_DIR,
+    *SOURCE_CAMPAIGN_DIRS.values(),
+    "evidence/tnsm-2026-12135-controlled-20261111T205011Z",
+    "evidence/tnsm-2026-12135-audit-p2-13-20261111T194023Z",
+    "evidence/tnsm-2026-12135-complementary-20261113T141029Z",
+    "evidence/tnsm-2026-12135-complementary-20261113T163024Z",
+    "evidence/tnsm-2026-12135-final-20261111T182327Z",
+    "evidence/2026-12135-r18-colocated-20261111T225015Z",
+    "evidence/tnsm-2026-12135-r18-smoke-20261113T134537Z",
+    "evidence/tnsm-2026-12135-rev1-20261110T124131Z",
+    "evidence/tnsm-2026-12135-sustained-txfix-20261111T005908Z",
+    "evidence/tnsm-host-pilot-20261111T203503Z",
+    "evidence/tnsm-script-dryrun-20261111T205307Z",
+    "artifacts/raw/tnsm-factorial",
+    "artifacts/raw/tnsm-2026-12135-controlled-20261111T205011Z",
+    "artifacts/raw/tnsm-2026-12135-final-20261111T182327Z",
+    "artifacts/raw/tnsm-2026-12135-full-20261112T200619Z",
+)
+
+
+def _within_historical_collection(path: PurePath) -> bool:
+    parts = path.parts
+    for directory in PROTECTED_EVIDENCE_DIRS:
+        protected = PurePath(directory).parts
+        size = len(protected)
+        for index in range(len(parts) - size + 1):
+            if parts[index:index + size] == protected:
+                return True
+    return False
+
+
 def is_protected_historical_output(out) -> bool:
-    text = str(out).replace("\\", "/")
-    return "2026-12135/" in text and text.endswith(EARLIER_EVIDENCE_DIR)
+    """Return whether an output path is a historical collection or lies within one."""
+    path = Path(out).expanduser()
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    lexical = Path(os.path.normpath(absolute))
+    resolved = absolute.resolve()
+    if _within_historical_collection(lexical) or _within_historical_collection(resolved):
+        return True
+
+    root = Path(__file__).resolve().parents[2]
+    for directory in PROTECTED_EVIDENCE_DIRS:
+        target = (root / directory).resolve()
+        if resolved == target or target in resolved.parents:
+            return True
+
+    # Other historical collections in this repository; dedicated run directories remain writable.
+    evidence = root / "evidence"
+    for base in (evidence, evidence.resolve()):
+        runs = base / "runs"
+        for candidate in (lexical, resolved):
+            if candidate == base or base in candidate.parents:
+                if runs not in candidate.parents:
+                    return True
+    return False
 
 
 def normalize_uncertainty_corrections(report: dict) -> dict:
@@ -92,3 +150,22 @@ def read_analysis_field(report: dict, field: str):
     if old is not None and old in report:
         return report[old]
     raise KeyError(field)
+
+
+def read_tls_window_role(scenario: str, name: str, window: dict) -> str | None:
+    """Interpret stored TLS window roles, including historical classifications."""
+    role = window.get("role")
+    if role == "complementary":
+        return {
+            ("A", "A4_A5"): "baseline",
+            ("A", "A_control"): "control",
+            ("B", "B_control"): "control",
+            ("C", "C_control"): "control",
+        }.get((scenario, name), role)
+    return role
+
+
+def is_tls_session_resumption_probe(observation: dict) -> bool:
+    """Read the current or historical marker of a TLS session resumption probe."""
+    return bool(observation.get("session_resumption_probe",
+                                observation.get("supplementary", False)))

@@ -1,6 +1,6 @@
 """End-to-end SQLite recovery over real HTTPS/mTLS (Docker), not in-process process_*.
 
-Complements ``test_sqlite_crash_recovery.py`` (which calls service functions directly).
+Extends the coverage of ``test_sqlite_crash_recovery.py`` (which calls service functions directly).
 
 Smoke only: one kill/restart cycle. Definitive repeats belong to the final campaign.
 

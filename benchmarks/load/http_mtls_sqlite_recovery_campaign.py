@@ -378,8 +378,19 @@ def main() -> int:
     args = p.parse_args()
 
     out = args.out_dir.expanduser().resolve()
-    if history_compat.is_protected_historical_output(out):
-        raise SystemExit("refusing to write into the earlier historical evidence dataset")
+    output_paths = [
+        out,
+        out / "cycles",
+        out / "cycles_done.txt",
+        out / "recovery_cycles_summary.csv",
+        out / "campaign_manifest.json",
+    ]
+    output_paths.extend(
+        out / "cycles" / f"cycle_{cycle:02d}.json"
+        for cycle in range(args.start_cycle, args.cycles + 1)
+    )
+    if any(history_compat.is_protected_historical_output(path) for path in output_paths):
+        raise SystemExit("refusing to write into protected historical evidence")
     out.mkdir(parents=True, exist_ok=True)
     cycles_dir = out / "cycles"
     cycles_dir.mkdir(exist_ok=True)

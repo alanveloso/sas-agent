@@ -226,7 +226,7 @@ EXPERIMENT_UNITS: dict[str, dict[str, Any]] = {
         "mean_ci_appropriate_on_summary_n": False,
         "note": (
             "Primary inference: blocked log-contrasts across complete repeats. "
-            "CRD two-way ANOVA that ignores blocks is supplementary only."
+            "CRD two-way ANOVA that ignores blocks is an unblocked sensitivity analysis only."
         ),
         "p95_on_summary_n": "probe_grant_p95_ms is within-run probe p95 if present",
         "figure_dispersion": "tables use median/IQR over repeats; effects use block contrasts",

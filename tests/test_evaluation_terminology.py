@@ -256,5 +256,251 @@ class EvaluationTerminologyTests(unittest.TestCase):
             {"anova_crd_supplementary": 1}, "anova_crd_unblocked"), 1)
 
 
+class HistoricalOutputProtectionTests(unittest.TestCase):
+    def test_protected_collections_and_path_forms(self):
+        collections = (
+            "evidence/2026-12135",
+            "evidence/experiments",
+            "evidence/tnsm-2026-12135-full-20261112T200619Z",
+            "evidence/tnsm-2026-12135-complementary-20261113T141440Z",
+            "evidence/tnsm-2026-12135-controlled-20261111T205011Z",
+            "artifacts/raw/tnsm-factorial",
+        )
+        base = Path("/tmp/synthetic-repository")
+        with mock.patch.object(Path, "cwd", return_value=base):
+            for collection in collections:
+                paths = (
+                    str(base / collection),
+                    collection,
+                    f"{base / collection}/",
+                    f"{base}/./{collection}//cycles/./cycle_01.json",
+                    f"{base}/evidence/runs/../{collection[len('evidence/'):]}"
+                    if collection.startswith("evidence/") else
+                    f"{base}/artifacts/raw/new/../tnsm-factorial",
+                    f"{collection}/cycles/nested",
+                )
+                for path in paths:
+                    with self.subTest(path=path):
+                        self.assertTrue(compat.is_protected_historical_output(path))
+
+    def test_legitimate_and_similarly_named_outputs(self):
+        base = Path("/tmp/synthetic-repository")
+        paths = (
+            base / "evidence/runs/new",
+            base / "evidence/runs/new/11_recovery",
+            base / "evidence/runs/experiments",
+            base / "evidence/runs/2026-12135",
+            base / "evidence/2026-12135-copy",
+            base / "evidence/2026-121350",
+            base / "evidence/experiments-new",
+            base / "evidence/experiments_backup/cycles",
+            base / "my-evidence/experiments",
+            base / "other/experiments",
+            base / "artifacts/raw/tnsm-factorial-new",
+            base / "evidence/experiments/../runs/new",
+            base / "evidence/2026-12135/../runs/new",
+            Path("evidence/runs/new/"),
+            Path("./artifacts/raw/new"),
+            ROOT / "evidence/runs/new/11_recovery",
+        )
+        with mock.patch.object(Path, "cwd", return_value=base):
+            for path in paths:
+                with self.subTest(path=str(path)):
+                    self.assertFalse(compat.is_protected_historical_output(path))
+
+    def test_repository_evidence_outside_run_directories(self):
+        for path in (ROOT / "evidence", ROOT / "evidence/runs",
+                     ROOT / "evidence/another-historical-collection"):
+            with self.subTest(path=str(path)):
+                self.assertTrue(compat.is_protected_historical_output(path))
+
+    def test_symbolic_links_to_historical_collections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            historical = base / "evidence/experiments"
+            historical.mkdir(parents=True)
+            runs = base / "evidence/runs"
+            runs.mkdir()
+            alias = runs / "alias"
+            alias.symlink_to(historical, target_is_directory=True)
+            legitimate = runs / "new"
+            legitimate.mkdir()
+            other_alias = runs / "other-alias"
+            other_alias.symlink_to(legitimate, target_is_directory=True)
+
+            self.assertTrue(compat.is_protected_historical_output(alias))
+            self.assertTrue(compat.is_protected_historical_output(alias.resolve()))
+            self.assertTrue(compat.is_protected_historical_output(alias / "cycles"))
+            self.assertFalse(compat.is_protected_historical_output(other_alias.resolve()))
+            self.assertEqual(list(historical.iterdir()), [])
+
+    def test_recovery_benchmark_rejects_protected_output_before_writing(self):
+        module_path = ROOT / "benchmarks/load/http_mtls_sqlite_recovery_campaign.py"
+        syntax = ast.parse(module_path.read_text(encoding="utf-8"))
+        main = next(node for node in syntax.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        start = next(i for i, node in enumerate(main.body)
+                     if isinstance(node, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == "out" for t in node.targets))
+        end = next(i for i, node in enumerate(main.body)
+                   if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                   and isinstance(node.value.func, ast.Attribute)
+                   and node.value.func.attr == "mkdir")
+        check = ast.Module(body=main.body[start:end], type_ignores=[])
+        code = compile(ast.fix_missing_locations(check), str(module_path), "exec")
+
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            historical = base / "evidence/experiments"
+            historical.mkdir(parents=True)
+            legitimate = base / "evidence/runs/new"
+            legitimate.mkdir(parents=True)
+
+            def verify(path):
+                args = SimpleNamespace(out_dir=path, start_cycle=1, cycles=1)
+                exec(code, {"args": args, "history_compat": compat})
+
+            for path in (historical, historical / "cycles", base / "evidence/2026-12135"):
+                with self.subTest(path=str(path)), self.assertRaises(SystemExit):
+                    verify(path)
+            verify(legitimate)
+            (legitimate / "cycles").symlink_to(historical, target_is_directory=True)
+            with self.assertRaises(SystemExit):
+                verify(legitimate)
+            self.assertEqual(list(historical.iterdir()), [])
+
+
+class TLSObservationTerminologyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        load_dir = str(ROOT / "benchmarks/load")
+        cls.added = load_dir not in sys.path
+        if cls.added:
+            sys.path.insert(0, load_dir)
+        import persistent_mtls_revocation_bench
+        cls.bench = persistent_mtls_revocation_bench
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.added:
+            sys.path.remove(str(ROOT / "benchmarks/load"))
+
+    def record(self, scenario):
+        steps = {
+            "A": (("A4", "A5", "A8", "A11"), ("A5_control", "A11_control")),
+            "B": (("B6", "B10"), ("B6_control", "B12_control")),
+            "C": (("C3", "C7"), ("C4_control", "C9_control")),
+        }[scenario]
+        requests = []
+        for index, (client, names) in enumerate(zip(("subject", "control"), steps)):
+            previous = None
+            for offset, step in enumerate(names):
+                new = offset == 0
+                obs = {
+                    "step": step, "request_id": step, "client": f"run/{client}",
+                    "local_address": ["127.0.0.1", 40000 + index],
+                    "remote_address": ["127.0.0.1", 9000],
+                    "socket_inode": 100 + index,
+                    "server_instance": "container", "server_generation": 1,
+                    "tcp_connections_started": int(new),
+                    "tls_handshakes_started": int(new),
+                    "tls_handshakes_completed": int(new),
+                    "http_trace_observed": True, "session_resumed": False,
+                    "new_handshake_observed": new,
+                }
+                obs["connection_classification"] = self.bench.classify_connection(obs, previous)
+                requests.append(obs)
+                previous = obs
+        return {"run_id": "run", "scenario": scenario, "requests": requests}
+
+    def test_window_roles_distinguish_baseline_control_critical_and_global(self):
+        expected = {
+            "A": {"A5_A8": "critical", "A8_A11": "critical", "A4_A11": "global",
+                  "A4_A5": "baseline", "A_control": "control"},
+            "B": {"B6_B10": "critical", "B_global": "global", "B_control": "control"},
+            "C": {"C3_C7": "critical", "C_global": "global", "C_control": "control"},
+        }
+        for scenario, roles in expected.items():
+            with self.subTest(scenario=scenario):
+                windows = self.bench.connection_windows(self.record(scenario))
+                self.assertEqual({name: w["role"] for name, w in windows.items()}, roles)
+                for name, window in windows.items():
+                    self.assertEqual(window["status"], "confirmed", name)
+                for name, client, _, _, role in self.bench.WINDOWS[scenario]:
+                    if role == "control":
+                        self.assertEqual(client, "control", name)
+                    elif role == "baseline":
+                        self.assertEqual(client, "subject", name)
+
+    def test_reconnections_remain_distinct_across_window_roles(self):
+        for step, affected in (
+            ("A5", ("A4_A5", "A4_A11")),
+            ("A8", ("A5_A8", "A4_A11")),
+            ("A11_control", ("A_control",)),
+        ):
+            with self.subTest(step=step):
+                record = self.record("A")
+                obs = next(r for r in record["requests"] if r["step"] == step)
+                obs.update(tcp_connections_started=1, tls_handshakes_started=1,
+                           tls_handshakes_completed=1, socket_inode=999,
+                           connection_classification="automatic_reconnection")
+                windows = self.bench.connection_windows(record)
+                for name, window in windows.items():
+                    self.assertEqual(
+                        window["status"],
+                        "reconnection_observed" if name in affected else "confirmed",
+                        name,
+                    )
+
+    def test_resumption_probe_records_specific_marker(self):
+        from types import SimpleNamespace
+        lab = SimpleNamespace(
+            run_id="run", record={"requests": []}, observations={},
+            container_id="container", generation=1, save=mock.Mock(),
+        )
+        subject = SimpleNamespace(stream=None, tls_session=None)
+        with mock.patch.object(self.bench, "info", return_value=None), \
+                mock.patch.object(self.bench.socket, "create_connection",
+                                  side_effect=AssertionError("network forbidden")):
+            for step in ("C9_resumption", "C12_resumption"):
+                obs = self.bench.resumption_probe(lab, subject, step)
+                self.assertIs(obs["session_resumption_probe"], True)
+                self.assertNotIn("supplementary", obs)
+                self.assertEqual(obs["unavailable_reason"], "original TLS session unavailable")
+                self.assertIsNone(obs["session_resumed"])
+                self.assertTrue(compat.is_tls_session_resumption_probe(obs))
+
+        tree_ = tree("benchmarks/load/persistent_mtls_revocation_bench.py")
+        rows = [
+            (node.args[1].value, node.args[2].value)
+            for node in ast.walk(tree_)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "add_row" and len(node.args) >= 3
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[2], ast.Constant)
+        ]
+        for step in ("C9_resumption", "C12_resumption"):
+            self.assertIn((step, "TLS session resumption observation"), rows)
+        self.assertIn(("C8", "new TLS handshake; HTTP 200"), rows)
+
+    def test_historical_tls_classifications_remain_readable(self):
+        for scenario, name, expected in (
+            ("A", "A4_A5", "baseline"),
+            ("A", "A_control", "control"),
+            ("B", "B_control", "control"),
+            ("C", "C_control", "control"),
+        ):
+            window = {"role": "complementary"}
+            self.assertEqual(compat.read_tls_window_role(scenario, name, window), expected)
+            self.assertEqual(window, {"role": "complementary"})
+        self.assertEqual(compat.read_tls_window_role("A", "A5_A8", {"role": "critical"}),
+                         "critical")
+        self.assertEqual(compat.read_tls_window_role("A", "A4_A11", {"role": "global"}),
+                         "global")
+        self.assertTrue(compat.is_tls_session_resumption_probe({"supplementary": True}))
+        self.assertFalse(compat.is_tls_session_resumption_probe({}))
+
+
 if __name__ == "__main__":
     unittest.main()

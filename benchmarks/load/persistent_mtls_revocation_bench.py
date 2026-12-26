@@ -396,18 +396,18 @@ WINDOWS = {
         ("A5_A8", "subject", "A5", "A8", "critical"),
         ("A8_A11", "subject", "A8", "A11", "critical"),
         ("A4_A11", "subject", "A4", "A11", "global"),
-        ("A4_A5", "subject", "A4", "A5", "complementary"),
-        ("A_control", "control", "A5_control", "A11_control", "complementary"),
+        ("A4_A5", "subject", "A4", "A5", "baseline"),
+        ("A_control", "control", "A5_control", "A11_control", "control"),
     ),
     "B": (
         ("B6_B10", "subject", "B6", "B10", "critical"),
         ("B_global", "subject", "B3_register_subject", None, "global"),
-        ("B_control", "control", "B6_control", "B12_control", "complementary"),
+        ("B_control", "control", "B6_control", "B12_control", "control"),
     ),
     "C": (
         ("C3_C7", "subject", "C3", "C7", "critical"),
         ("C_global", "subject", "C3", None, "global"),
-        ("C_control", "control", "C4_control", "C9_control", "complementary"),
+        ("C_control", "control", "C4_control", "C9_control", "control"),
     ),
 }
 STEP_WINDOWS = {
@@ -1603,11 +1603,11 @@ def scenario_b(lab: Lab) -> None:
 
 
 def resumption_probe(lab: Lab, subject: Client, step: str) -> dict[str, Any]:
-    """Supplementary new TCP connection offering the original TLS session."""
+    """Probe TLS session resumption over a new TCP connection offering the original session."""
     obs: dict[str, Any] = {
         "request_id": f"{lab.run_id}-r{len(lab.record['requests']) + 1:04d}",
         "step": step, "client": f"{lab.run_id}/{step}", "method": "GET",
-        "path": "/v1.3/status", "supplementary": True,
+        "path": "/v1.3/status", "session_resumption_probe": True,
         "server_instance": lab.container_id, "server_generation": lab.generation,
         "started": stamp(), "http_status": None, "sas_response_code": None,
         "tcp_connections_started": 0, "tls_handshakes_started": 0,
@@ -1778,11 +1778,11 @@ def scenario_c(lab: Lab) -> None:
             baseline="C3", control=c9_control)
     add_row(lab, "C8", "new TLS handshake; HTTP 200", before=initial_crl,
             after=updated, control=c9_control)
-    add_row(lab, "C9_resumption", "supplementary session resumption observation",
+    add_row(lab, "C9_resumption", "TLS session resumption observation",
             control=c9_control)
     add_row(lab, "C12", "TLS certificate revoked", before=initial_crl,
             after=updated, control=c13)
-    add_row(lab, "C12_resumption", "supplementary session resumption observation",
+    add_row(lab, "C12_resumption", "TLS session resumption observation",
             control=c13)
     add_row(lab, "C13_control", "HTTP 200", control=c13)
 
