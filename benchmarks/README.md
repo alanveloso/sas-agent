@@ -29,6 +29,43 @@ Instrumentação de latência: `SAS_TIMING=1` (desligada por padrão na app).
 
 > Prefer `./scripts/evaluate.sh` for the laboratory evaluation workflow. `run_campaign.py` remains a low-level benchkit runner writing under `artifacts/raw/`.
 
+## Validação independente de provisionamento
+
+Estágio opcional, excluído de `all`: cenário A, 1500 dispositivos, K=1, 3 e 5,
+em 20 blocos aleatorizados (60 implantações). Mantém o K=3 selecionado na
+calibração original e os limites dessa calibração.
+
+```bash
+export OUT_ROOT="$PWD/evidence/runs/provisioning-validation"
+export CERTS_DIR=/path/to/harness/certs
+export IMAGE_TAG=sas-agent:article
+
+./scripts/evaluate.sh preflight
+./scripts/evaluate.sh freeze
+PREPARE_ONLY=1 ./scripts/evaluate.sh provisioning_validation
+./scripts/evaluate.sh provisioning_validation
+# Após interrupção ou falha de infraestrutura:
+RESUME=1 ./scripts/evaluate.sh provisioning_validation
+# Após corrigir a infraestrutura, se uma imagem divergente interrompeu a campanha:
+RESUME=1 RECOVER_IMAGE_MISMATCH="infraestrutura corrigida" \
+  ./scripts/evaluate.sh provisioning_validation
+
+.venv/bin/python analysis/provisioning_validation.py \
+  --campaign "$OUT_ROOT/15_provisioning_validation" \
+  --out-dir "$OUT_ROOT/15_provisioning_validation_analysis"
+```
+
+`PROVISIONING_VALIDATION_SEED` permite definir a semente antes de congelar o
+plano. O padrão é 204242, pois as sementes derivadas de 104242 coincidem com
+sementes históricas dos experimentos colocados. A nova modalidade usa
+identidades de dispositivos independentes de K; a distribuição do espectro
+entre instâncias continua dependendo de K.
+
+A persistência efetiva é consultada após as medições. Violações de limites,
+falhas do SAS Agent e medições ausentes são preservadas e não são repetidas.
+A calibração histórica não registrou os PRAGMAs efetivos do SQLite; a análise
+identifica essa persistência como declarada e não verificada.
+
 ## Cenário integrado de gerenciamento por BandProfile
 
 Estágio opcional, excluído de `all`. Executa três instâncias reais do SAS Agent

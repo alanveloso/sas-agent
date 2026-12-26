@@ -78,7 +78,7 @@ Stages (run independently; resume via STAGE_*_DONE):
   process_concurrency container_concurrency container_per_agent
   sustained colocated recovery
   k5_validation k3_validation offline_selection
-  integrated_band_profile (opt-in; excluded from all)
+  integrated_band_profile provisioning_validation (opt-in; excluded from all)
   analyze validate checksums
   status dry-run all
 
@@ -264,7 +264,7 @@ stage_freeze() {
   for early in coldstart lifecycle tls persistence factorial \
                process_concurrency container_concurrency container_per_agent \
                sustained colocated recovery k5_validation k3_validation \
-               integrated_band_profile; do
+               integrated_band_profile provisioning_validation; do
     if stage_done "$early"; then
       die "cannot freeze after stage $early already DONE — freeze must precede definitive experiments"
     fi
@@ -283,6 +283,7 @@ files = [
   "benchmarks/load/common.py",
   "benchmarks/load/colocated_sustained_bench.py",
   "benchmarks/load/container_concurrency_bench.py",
+  "benchmarks/load/provisioning_validation.py","analysis/provisioning_validation.py",
   "benchmarks/load/lifecycle_decomp_bench.py",
   "benchmarks/load/unified_coldstart.py",
   "benchmarks/load/http_mtls_sqlite_recovery_campaign.py",
@@ -868,6 +869,95 @@ stage_integrated_band_profile() {
   mark_done integrated_band_profile
 }
 
+stage_provisioning_validation() {
+  refuse_published_tree
+  require_freeze
+  if [[ $# -gt 0 ]]; then
+    die "provisioning_validation uses a fixed design; configure PROVISIONING_VALIDATION_SEED"
+  fi
+  [[ "$SMOKE" == "0" ]] || die "provisioning_validation requires the frozen 60-deployment design"
+  local out="$OUT_ROOT/15_provisioning_validation"
+  local seed="${PROVISIONING_VALIDATION_SEED:-204242}"
+  [[ "$(realpath -m "$out")" == "$OUT_ROOT/15_provisioning_validation" ]] \
+    || die "provisioning_validation output must not be a symbolic link"
+  [[ "$seed" =~ ^[0-9]+$ ]] || die "invalid PROVISIONING_VALIDATION_SEED: $seed"
+
+  # Verify the campaign freeze and preserve the original selection limits.
+  "$PY" - "$OUT_ROOT/meta/protocol_frozen.json" "$P4_STARTUP" "$P4_PROV" \
+      "$P4_GRANT_P95" "$P4_MEM" <<'PY'
+import json, sys
+from pathlib import Path
+frozen = json.loads(Path(sys.argv[1]).read_text())
+limits = [float(v) for v in sys.argv[2:]]
+expected = [60.0, 1.5, 1000.0, 2048.0]
+recorded = frozen.get("params", {}).get("P4", {})
+actual = [recorded.get(k) for k in (
+    "startup_sec", "provisioning_sec", "grant_batch_p95_ms", "memory_mb"
+)]
+if limits != expected or actual != expected:
+    raise SystemExit("ERROR: provisioning_validation requires the original calibration limits")
+PY
+
+  local args=(
+    --out-dir "$out"
+    --seed "$seed"
+    --image "$IMAGE_TAG"
+    --certs-dir "$CERTS_DIR"
+  )
+  args+=(--image-id "$(image_id)")
+  if [[ "$DRY_RUN" == "1" ]]; then
+    run_cmd provisioning_validation "$PY" benchmarks/load/provisioning_validation.py \
+      "${args[@]}" --plan-only
+    return 0
+  fi
+
+  if stage_done provisioning_validation; then
+    require_files provisioning_validation "$out/plan.json" \
+      "$out/container_concurrency_runs.csv" "$out/container_concurrency_manifest.json" \
+      "$out/grant_batches.csv"
+    "$PY" benchmarks/load/provisioning_validation.py \
+      --out-dir "$out" --seed "$seed" --image-id "$(image_id)" --verify-complete
+    log "provisioning_validation already done"
+    return 0
+  fi
+
+  if [[ "${PREPARE_ONLY:-0}" == "1" ]]; then
+    run_cmd provisioning_validation "$PY" benchmarks/load/provisioning_validation.py \
+      "${args[@]}" --prepare-only
+    record_attempt provisioning_validation "prepared_only" "seed=$seed"
+    return 0
+  fi
+
+  if ! git diff --quiet HEAD --; then
+    die "provisioning_validation requires committed tracked files"
+  fi
+  if [[ "${RESUME:-0}" == "1" ]]; then
+    [[ -f "$out/plan.json" ]] || die "cannot resume without a frozen plan: $out/plan.json"
+    args+=(--resume)
+  elif [[ -d "$out/attempts" ]]; then
+    die "provisioning_validation already has executions; use RESUME=1"
+  fi
+  if [[ -n "${RECOVER_IMAGE_MISMATCH:-}" ]]; then
+    [[ "${RESUME:-0}" == "1" ]] || die "RECOVER_IMAGE_MISMATCH requires RESUME=1"
+    args+=(--recover-image-mismatch "$RECOVER_IMAGE_MISMATCH")
+  fi
+
+  local ec=0
+  run_cmd provisioning_validation "$PY" benchmarks/load/provisioning_validation.py \
+    "${args[@]}" || ec=$?
+  if [[ "$ec" -ne 0 ]]; then
+    mkdir -p "$OUT_ROOT/meta"
+    echo "FAIL provisioning_validation exit=$ec" >>"$OUT_ROOT/meta/failures.log"
+    return "$ec"
+  fi
+  require_files provisioning_validation "$out/plan.json" \
+    "$out/container_concurrency_runs.csv" "$out/container_concurrency_manifest.json" \
+    "$out/grant_batches.csv"
+  "$PY" benchmarks/load/provisioning_validation.py \
+    --out-dir "$out" --seed "$seed" --image-id "$(image_id)" --verify-complete
+  mark_done provisioning_validation
+}
+
 stage_offline_selection() {
   require_freeze
   stage_done offline_selection && return 0
@@ -1032,7 +1122,7 @@ stage_status() {
            boundary robustness winnforum coldstart lifecycle tls persistence factorial \
            process_concurrency container_concurrency container_per_agent \
            sustained colocated recovery k5_validation k3_validation offline_selection \
-           integrated_band_profile analyze checksums; do
+           integrated_band_profile provisioning_validation analyze checksums; do
     if stage_done "$s"; then echo "DONE $s"; else echo "TODO $s"; fi
   done
 }
@@ -1104,6 +1194,7 @@ case "$STAGE" in
   k3_validation) stage_k3_validation ;;
   offline_selection) stage_offline_selection ;;
   integrated_band_profile) stage_integrated_band_profile "$@" ;;
+  provisioning_validation) stage_provisioning_validation "$@" ;;
   analyze|validate) stage_analyze ;;
   checksums) stage_checksums ;;
   status) stage_status ;;
