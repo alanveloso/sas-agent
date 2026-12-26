@@ -463,6 +463,12 @@ class DockerRunSpec:
     band_high_hz: int | None = None
     # Extra container environment variables (e.g. SAS_TLS_CLIENT_AUTH=none).
     extra_env: Mapping[str, str] | None = None
+    # Opt-in settings for harnesses that track ownership of every resource.
+    data_volume: str | None = None
+    network: str | None = None
+    labels: Mapping[str, str] | None = None
+    remove_existing: bool = True
+    timeout_sec: float = 120
 
 
 def docker_rm(name: str) -> None:
@@ -477,7 +483,8 @@ def docker_rm(name: str) -> None:
 
 def docker_run(spec: DockerRunSpec) -> str:
     """Start a detached container; returns container id. Timer starts before call."""
-    docker_rm(spec.name)
+    if spec.remove_existing:
+        docker_rm(spec.name)
     certs = str(spec.certs_dir.expanduser().resolve())
     cmd = [
         "docker",
@@ -506,6 +513,12 @@ def docker_run(spec: DockerRunSpec) -> str:
         cmd += ["-e", f"BAND_LOW={spec.band_low_hz}"]
     if spec.band_high_hz is not None:
         cmd += ["-e", f"BAND_HIGH={spec.band_high_hz}"]
+    if spec.data_volume is not None:
+        cmd += ["-v", f"{spec.data_volume}:/data"]
+    if spec.network is not None:
+        cmd += ["--network", spec.network]
+    for key, value in (spec.labels or {}).items():
+        cmd += ["--label", f"{key}={value}"]
     extra_env = dict(spec.extra_env or {})
     admin_cert = spec.certs_dir.expanduser().resolve() / "domain_proxy.cert"
     if "SAS_ADMIN_CERT_SHA256" not in extra_env and admin_cert.is_file():
@@ -519,7 +532,7 @@ def docker_run(spec: DockerRunSpec) -> str:
         check=False,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=spec.timeout_sec,
     )
     if proc.returncode != 0:
         raise RuntimeError(

@@ -78,6 +78,7 @@ Stages (run independently; resume via STAGE_*_DONE):
   process_concurrency container_concurrency container_per_agent
   sustained colocated recovery
   k5_validation k3_validation offline_selection
+  integrated_band_profile (opt-in; excluded from all)
   analyze validate checksums
   status dry-run all
 
@@ -262,7 +263,8 @@ stage_freeze() {
   local early
   for early in coldstart lifecycle tls persistence factorial \
                process_concurrency container_concurrency container_per_agent \
-               sustained colocated recovery k5_validation k3_validation; do
+               sustained colocated recovery k5_validation k3_validation \
+               integrated_band_profile; do
     if stage_done "$early"; then
       die "cannot freeze after stage $early already DONE — freeze must precede definitive experiments"
     fi
@@ -775,6 +777,97 @@ EOF
   mark_done k3_validation
 }
 
+stage_integrated_band_profile() {
+  refuse_published_tree
+  require_freeze
+  if stage_done integrated_band_profile; then
+    log "integrated_band_profile already done"
+    return 0
+  fi
+
+  local out="$OUT_ROOT/14_integrated_band_profile"
+  local frozen="$OUT_ROOT/meta/integrated_band_profile_frozen.json"
+  local args=(
+    --seed "$SEED"
+    --image "$IMAGE_TAG"
+    --certs-dir "$CERTS_DIR"
+    --out-dir "$out"
+    --freeze-plan "$frozen"
+  )
+  if [[ "$SMOKE" == "1" ]]; then
+    args+=(
+      --repeats 1
+      --population-a 10 --population-b 6 --population-c 4
+      --concurrent-sec 10 --continuity-sec 10
+    )
+  fi
+  args+=("$@")
+
+  if [[ "${PREPARE_ONLY:-0}" == "1" ]]; then
+    args+=(--prepare-only)
+  fi
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    run_cmd integrated_band_profile "$PY" benchmarks/load/integrated_band_profile_bench.py \
+      "${args[@]}" --plan-only
+    return 0
+  fi
+
+  if [[ "${PREPARE_ONLY:-0}" == "1" ]]; then
+    run_cmd integrated_band_profile "$PY" benchmarks/load/integrated_band_profile_bench.py "${args[@]}"
+    record_attempt integrated_band_profile "prepared_only" ""
+    return 0
+  fi
+
+  mkdir -p "$out"
+  local previous=0
+  if [[ -f "$out/latest_attempt.json" ]]; then
+    previous=1
+  fi
+  # Also recover when a previous process was killed before writing latest_attempt.
+  local attempt
+  for attempt in "$out"/attempt_*; do
+    [[ -d "$attempt" ]] && previous=1
+  done
+  if [[ "$previous" == "1" ]]; then
+    args+=(--resume)
+  fi
+
+  local previous_latest=""
+  if [[ -f "$out/latest_attempt.json" ]]; then
+    previous_latest="$(cat "$out/latest_attempt.json")"
+  fi
+
+  local ec=0
+  run_cmd integrated_band_profile "$PY" benchmarks/load/integrated_band_profile_bench.py \
+    "${args[@]}" --image-id "$(image_id)" || ec=$?
+
+  local validation=0
+  if [[ -f "$out/latest_attempt.json" ]] \
+      && [[ "$(cat "$out/latest_attempt.json")" != "$previous_latest" ]]; then
+    run_cmd integrated_band_profile_validate "$PY" \
+      analysis/validate_integrated_band_profile.py "$out" \
+      >"$out/validation_latest.json" || validation=$?
+  else
+    validation=1
+  fi
+  # Exit 3 means every scheduled run reached a retained experimental outcome,
+  # including unfavorable or inconclusive outcomes.
+  if [[ ( "$ec" -ne 0 && "$ec" -ne 3 ) || "$validation" -ne 0 ]]; then
+    echo "FAIL integrated_band_profile exit=$ec validation=$validation" \
+      >>"$OUT_ROOT/meta/failures.log"
+    [[ "$ec" -eq 0 || "$ec" -eq 3 ]] && ec="$validation"
+    return "$ec"
+  fi
+  require_files integrated_band_profile "$out/latest_attempt.json" "$out/validation_latest.json"
+  if [[ "$ec" -eq 3 ]]; then
+    record_attempt integrated_band_profile "completed_with_experimental_findings" \
+      "intact evidence retained; see validation_latest.json"
+    log "integrated_band_profile collection complete; experimental findings are recorded in $out/validation_latest.json"
+  fi
+  mark_done integrated_band_profile
+}
+
 stage_offline_selection() {
   require_freeze
   stage_done offline_selection && return 0
@@ -939,7 +1032,7 @@ stage_status() {
            boundary robustness winnforum coldstart lifecycle tls persistence factorial \
            process_concurrency container_concurrency container_per_agent \
            sustained colocated recovery k5_validation k3_validation offline_selection \
-           analyze checksums; do
+           integrated_band_profile analyze checksums; do
     if stage_done "$s"; then echo "DONE $s"; else echo "TODO $s"; fi
   done
 }
@@ -1010,6 +1103,7 @@ case "$STAGE" in
   k5_validation) stage_k5_validation ;;
   k3_validation) stage_k3_validation ;;
   offline_selection) stage_offline_selection ;;
+  integrated_band_profile) stage_integrated_band_profile "$@" ;;
   analyze|validate) stage_analyze ;;
   checksums) stage_checksums ;;
   status) stage_status ;;
