@@ -27,7 +27,7 @@ from typing import Any
 
 import httpx
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 LOAD_DIR = Path(__file__).resolve().parent
@@ -91,7 +91,10 @@ FIELDS = [
     "state_after", "same_connection_confirmed", "connection_classification",
     "new_handshake_observed", "session_resumption", "http_status", "sas_response_code",
     "grant_state", "positive_control", "expected_result", "observed_result",
-    "classification",
+    "classification", "observation_classification", "continuity_window",
+    "continuity_status", "global_continuity", "connection_windows",
+    "harness_status", "observation_coverage", "resume_eligible",
+    "artifact_integrity", "attempt_count", "attempt_history", "heartbeat_timing",
 ]
 
 DB_SCRIPT = r'''
@@ -309,35 +312,113 @@ def classify_connection(obs: dict[str, Any], previous: dict[str, Any] | None) ->
     return "reused_connection"
 
 
+def valid_baseline(base: dict[str, Any]) -> bool:
+    """A window may begin on a newly established or an already reused connection."""
+    if (
+        endpoint_key(base) is None
+        or not base.get("server_instance")
+        or base.get("server_generation") is None
+    ):
+        return False
+    tcp = base.get("tcp_connections_started")
+    tls = base.get("tls_handshakes_started")
+    if tcp == 1 and tls == 1 and base.get("tls_handshakes_completed") == 1:
+        return base.get("connection_classification") in (
+            "new_connection_new_tls_session",
+            "new_connection_resumed_tls_session",
+            "new_connection_unknown_resumption",
+            "automatic_reconnection",
+        )
+    return (
+        tcp == 0 and tls == 0
+        and base.get("connection_classification") == "reused_connection"
+        and bool(base.get("http_trace_observed"))
+    )
+
+
 def continuity(requests: list[dict[str, Any]]) -> bool | None:
     """Confirm continuity only across every request, including keep-alive probes."""
     if len(requests) < 2:
         return None
     base = requests[0]
     key = endpoint_key(base)
-    unknown = (
-        key is None
-        or base.get("tcp_connections_started") != 1
-        or base.get("tls_handshakes_completed") != 1
-    )
+    unknown = not valid_baseline(base)
     for previous, current in zip(requests, requests[1:]):
-        if current.get("tcp_connections_started", 0) or current.get("tls_handshakes_started", 0):
-            return False
         if (
-            current.get("server_instance") != base.get("server_instance")
-            or current.get("server_generation") != base.get("server_generation")
+            current.get("tcp_connections_started", 0)
+            or current.get("tls_handshakes_started", 0)
+            or current.get("connection_classification") == "automatic_reconnection"
+        ):
+            return False
+        for field in ("server_instance", "server_generation", "local_address",
+                      "remote_address", "socket_inode"):
+            before, after = base.get(field), current.get(field)
+            if before is None or after is None:
+                unknown = True
+            elif (
+                list(before) != list(after)
+                if field in ("local_address", "remote_address") else before != after
+            ):
+                return False
+        if (
+            base.get("transport_id") and current.get("transport_id")
+            and base["transport_id"] != current["transport_id"]
         ):
             return False
         current_key = endpoint_key(current)
         if key is not None and current_key is not None and current_key != key:
             return False
+        a, b = previous.get("connection_id"), current.get("connection_id")
+        if a and b and a != b:
+            return False
         if (
             current_key is None
             or current.get("connection_classification") != "reused_connection"
             or previous.get("server_closed_connection")
+            or current.get("tcp_connections_started") is None
+            or current.get("tls_handshakes_started") is None
         ):
             unknown = True
     return None if unknown else True
+
+
+def continuity_label(value: bool | None) -> str:
+    if value is True:
+        return "confirmed"
+    if value is False:
+        return "reconnection_observed"
+    return "insufficient_evidence"
+
+
+# Each window is (name, client, first step, last step, role).
+WINDOWS = {
+    "A": (
+        ("A5_A8", "subject", "A5", "A8", "critical"),
+        ("A8_A11", "subject", "A8", "A11", "critical"),
+        ("A4_A11", "subject", "A4", "A11", "global"),
+        ("A4_A5", "subject", "A4", "A5", "complementary"),
+        ("A_control", "control", "A5_control", "A11_control", "complementary"),
+    ),
+    "B": (
+        ("B6_B10", "subject", "B6", "B10", "critical"),
+        ("B_global", "subject", "B3_register_subject", None, "global"),
+        ("B_control", "control", "B6_control", "B12_control", "complementary"),
+    ),
+    "C": (
+        ("C3_C7", "subject", "C3", "C7", "critical"),
+        ("C_global", "subject", "C3", None, "global"),
+        ("C_control", "control", "C4_control", "C9_control", "complementary"),
+    ),
+}
+STEP_WINDOWS = {
+    "A5": "A4_A5", "A8": "A5_A8", "A11": "A8_A11",
+    "B10": "B6_B10", "C7": "C3_C7",
+}
+FIELDS.extend(
+    f"continuity_{name}"
+    for scenario_windows in WINDOWS.values()
+    for name, _, _, _, _ in scenario_windows
+)
 
 
 def error_chain(exc: BaseException | None, extra: list[BaseException] | None = None) -> list[BaseException]:
@@ -463,6 +544,137 @@ def grant_termination_kind(grant: dict[str, Any]) -> str:
     return "other_termination"
 
 
+def validate_pki(certs: Path, certificates: dict[str, Any]) -> dict[str, Any]:
+    """Validate laboratory PKI files without recording private material."""
+    def fail(message: str) -> None:
+        raise Stop("preparation_failure", f"laboratory PKI validation failed: {message}")
+
+    def public_bytes(key: Any) -> bytes:
+        return key.public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+
+    now = datetime.now(timezone.utc)
+    loaded: dict[str, x509.Certificate] = {}
+    names = ("ca", "server", "client", "control", "domain_proxy")
+    for name in names:
+        path = certs / f"{name}.cert"
+        try:
+            data = path.read_bytes()
+            if b"-----BEGIN CERTIFICATE-----" not in data:
+                raise ValueError("not PEM")
+            cert = x509.load_pem_x509_certificate(data)
+        except (OSError, ValueError):
+            fail(f"{name}.cert is missing or is not a readable PEM certificate")
+        if not cert.not_valid_before_utc <= now < cert.not_valid_after_utc:
+            fail(f"{name}.cert is outside its validity period")
+        loaded[name] = cert
+
+    ca = loaded["ca"]
+    role_sas = x509.ObjectIdentifier("1.3.6.1.4.1.46609.1.1.1")
+    role_zone = x509.ObjectIdentifier("1.3.6.1.4.1.46609.1.2")
+    for name, cert in loaded.items():
+        try:
+            cert.verify_directly_issued_by(ca)
+        except Exception:  # noqa: BLE001
+            fail(f"{name}.cert was not issued by the laboratory CA")
+        try:
+            constraints = cert.get_extension_for_class(x509.BasicConstraints).value
+            if name == "ca":
+                purpose_ok = constraints.ca
+            else:
+                usage = cert.get_extension_for_class(x509.ExtendedKeyUsage).value
+                expected = (
+                    ExtendedKeyUsageOID.SERVER_AUTH if name == "server"
+                    else ExtendedKeyUsageOID.CLIENT_AUTH
+                )
+                purpose_ok = not constraints.ca and expected in usage
+                if name != "server":
+                    policies = {
+                        p.policy_identifier for p in
+                        cert.get_extension_for_class(x509.CertificatePolicies).value
+                    }
+                    purpose_ok = purpose_ok and role_sas in policies and role_zone not in policies
+        except x509.ExtensionNotFound:
+            purpose_ok = False
+        if not purpose_ok:
+            fail(f"{name}.cert has an inappropriate purpose")
+
+        recorded = certificates.get(name) or {}
+        sha1 = ":".join(f"{b:02X}" for b in cert.fingerprint(hashes.SHA1()))
+        if (
+            recorded.get("sha256") != cert_sha256_fingerprint(certs / f"{name}.cert")
+            or recorded.get("sha1") != sha1
+        ):
+            fail(f"recorded fingerprint differs for {name}.cert")
+
+    for name in ("server", "client", "control", "domain_proxy"):
+        path = certs / f"{name}.key"
+        try:
+            data = path.read_bytes()
+            if not re.search(rb"-----BEGIN (?:RSA |EC |ENCRYPTED )?PRIVATE KEY-----", data):
+                raise ValueError("not a private key")
+            key = serialization.load_pem_private_key(data, password=None)
+            matches = public_bytes(key.public_key()) == public_bytes(loaded[name].public_key())
+            mode = path.stat().st_mode & 0o777
+        except (OSError, ValueError, TypeError):
+            fail(f"{name}.key is missing or is not a readable PEM private key")
+        if not matches:
+            fail(f"{name}.key does not match {name}.cert")
+        if mode & 0o077:
+            fail(f"{name}.key permissions are not restricted")
+
+    if certs.stat().st_mode & 0o077:
+        fail("temporary certificate directory permissions are not restricted")
+
+    crl_path = certs / "crl" / "ca.crl.pem"
+    try:
+        data = crl_path.read_bytes()
+        if b"-----BEGIN X509 CRL-----" not in data:
+            raise ValueError("not PEM")
+        crl = x509.load_pem_x509_crl(data)
+        crl_ok = (
+            crl.issuer == ca.subject
+            and crl.is_signature_valid(ca.public_key())
+            and crl.last_update_utc <= now
+            and crl.next_update_utc is not None and now < crl.next_update_utc
+            and len(crl) == 0
+            and sorted(p.name for p in (certs / "crl").glob("*.crl.pem")) == ["ca.crl.pem"]
+        )
+    except (OSError, ValueError, TypeError):
+        crl_ok = False
+    if not crl_ok:
+        fail("initial CRL is missing, invalid or not empty")
+
+    admin = cert_sha256_fingerprint(certs / "domain_proxy.cert")
+    if admin != (certificates.get("domain_proxy") or {}).get("sha256"):
+        fail("administrative certificate fingerprint differs from the recorded fingerprint")
+    if any(
+        cert_sha256_fingerprint(certs / f"{name}.cert") == admin
+        for name in ("ca", "server", "client", "control")
+    ):
+        fail("administrative certificate is not independent")
+
+    try:
+        build_mtls_context(certs)
+        for name in ("client", "control"):
+            _client_ctx(certs, f"{name}.cert", f"{name}.key")
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.load_cert_chain(str(certs / "server.cert"), str(certs / "server.key"))
+        server.load_verify_locations(cafile=str(certs / "ca.cert"))
+        server.load_verify_locations(cafile=str(crl_path))
+    except (OSError, ValueError, ssl.SSLError):
+        fail("TLS contexts could not load the laboratory PKI")
+
+    return {
+        "valid": True, **stamp(),
+        "checked_certificates": list(names),
+        "checked_key_pairs": ["server", "client", "control", "domain_proxy"],
+        "admin_certificate_sha256": admin,
+        "initial_crl_sha256": sha256_file(crl_path),
+    }
+
+
 class Client:
     """Dedicated HTTP/1.1 client; observed reconnections are never hidden."""
 
@@ -529,6 +741,33 @@ class Client:
         self, step: str, method: str, path: str, body: Any = None,
         *, keepalive: bool = False,
     ) -> dict[str, Any]:
+        self.pending: dict[str, Any] | None = None
+        try:
+            return self._request(step, method, path, body, keepalive=keepalive)
+        except BaseException:
+            pending = self.pending
+            if pending is not None and not any(
+                r is pending for r in self.lab.record["requests"]
+            ):
+                pending["recording_incomplete"] = True
+                pending.setdefault("finished", stamp())
+                pending.setdefault("outcome", outcome(status=pending.get("http_status")))
+                operation = path.rsplit("/", 1)[-1]
+                item = sas_item(pending, operation)
+                response = item.get("response")
+                if isinstance(response, dict) and pending.get("sas_response_code") is None:
+                    pending["sas_response_code"] = response.get("responseCode")
+                pending.setdefault("connection_classification", "insufficient_evidence")
+                self.history.append(pending)
+                self.lab.record["requests"].append(pending)
+            raise
+        finally:
+            self.pending = None
+
+    def _request(
+        self, step: str, method: str, path: str, body: Any = None,
+        *, keepalive: bool = False,
+    ) -> dict[str, Any]:
         previous = self.history[-1] if self.history else None
         before = self.passive_state()
         trace = Trace()
@@ -546,6 +785,7 @@ class Client:
             "started": stamp(), "transport_before": before,
             "http_status": None, "sas_response_code": None, "body": None,
         }
+        self.pending = obs
         if previous:
             obs["idle_sec"] = obs["started"]["monotonic_sec"] - previous["finished"]["monotonic_sec"]
         response = None
@@ -706,7 +946,13 @@ class Lab:
                 eku=[ExtendedKeyUsageOID.CLIENT_AUTH], policy=fixture.ROLE_SAS,
             )
             (self.certs / f"{name}.cert").write_bytes(fixture._pem(cert))
-            (self.certs / f"{name}.key").write_bytes(fixture._pem(cert))
+            fd = os.open(
+                self.certs / f"{name}.key",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+            )
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(fixture._pem(key))
+        self.certs.chmod(0o700)
         for key_path in self.certs.glob("*.key"):
             key_path.chmod(0o600)
 
@@ -735,6 +981,7 @@ class Lab:
         if not crl["valid"] or crl["revoked_serials"]:
             raise Stop("preparation_failure", "initial laboratory CRL is invalid")
         self.record["crls"] = {"initial": crl}
+        self.record["pki_validation"] = validate_pki(self.certs, certificates)
 
     def fp(self, identity: str) -> str:
         return self.record["certificates"][identity]["sha1"]
@@ -780,6 +1027,9 @@ class Lab:
         ).stdout.split()[0]
 
     def start(self) -> None:
+        self.record["pki_validation"] = validate_pki(
+            self.certs, self.record.get("certificates") or {},
+        )
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
@@ -850,6 +1100,25 @@ class Lab:
         crl = self.container_crl()
         if crl != self.crl_info()["sha256"]:
             raise Stop("preparation_failure", "container CRL differs from host laboratory CRL")
+        container_env = dict(
+            item.split("=", 1)
+            for item in ((data.get("Config") or {}).get("Env") or [])
+            if "=" in item
+        )
+        admin = cert_sha256_fingerprint(self.certs / "domain_proxy.cert")
+        if (
+            container_env.get("SAS_ADMIN_CERT_SHA256") != admin
+            or container_env.get("SAS_TLS_CLIENT_AUTH") != "required"
+        ):
+            raise Stop("preparation_failure", "container administrative or mTLS configuration differs")
+        cert_mount = next(
+            (m for m in mounts if m.get("Destination") == "/app/src/harness/certs"), None,
+        )
+        if (
+            cert_mount is None or cert_mount.get("RW")
+            or Path(cert_mount.get("Source") or "").resolve() != self.certs.resolve()
+        ):
+            raise Stop("preparation_failure", "container laboratory certificate mount differs")
         self.record["generations"].append({
             "generation": self.generation, **state, "mounts": mounts,
             "crl_sha256_available_at_startup": crl,
@@ -1032,6 +1301,10 @@ def scenario_a(lab: Lab) -> None:
 
     before = lab.snapshot("before_change")
     started = stamp()
+    lab.record["change"] = {
+        "name": "peer_sas_removed", "started": started, "persisted": None,
+    }
+    lab.save()
     removal = lab.db(remove_peer=subject_fp)
     finished = stamp()
     after = lab.snapshot("after_change")
@@ -1079,9 +1352,9 @@ def scenario_a(lab: Lab) -> None:
     add_row(lab, "A5", "HTTP 200", baseline="A4", control=c0)
     add_row(lab, "A8", "HTTP 403 Peer SAS not authorized",
             before=sorted(peers(before)), after=sorted(peers(after)),
-            baseline="A4", control=c1)
+            baseline="A5", control=c1)
     add_row(lab, "A11", "HTTP 200", before=sorted(peers(after)),
-            after=sorted(peers(restored)), baseline="A4", control=c2)
+            after=sorted(peers(restored)), baseline="A8", control=c2)
 
 
 def pal_record(pal_id: str, user: str, low: int, expiration: str) -> dict[str, Any]:
@@ -1236,6 +1509,7 @@ def scenario_b(lab: Lab) -> None:
             )
             if not sas_ok(probe):
                 lab.record.setdefault("confounders", []).append("keepalive_probe_failed")
+            lab.save()
 
     before = lab.snapshot("before_change")
     sb, cb = pal_state(before, ds), pal_state(before, dc)
@@ -1248,6 +1522,16 @@ def scenario_b(lab: Lab) -> None:
     revoked = copy.deepcopy(ds["pal"])
     revoked["licenseStatus"] = "REVOKED"
     started = stamp()
+    at_intervention = remaining_validity(sb["grant"], started["utc"])
+    if any(v is not None and v <= 0 for v in at_intervention.values()):
+        confounders = lab.record.setdefault("confounders", [])
+        if "natural_expiration_before_intervention" not in confounders:
+            confounders.append("natural_expiration_before_intervention")
+    lab.record["heartbeat_timing"].update({
+        "server_heartbeat_interval_sec": hb.get("heartbeatInterval"),
+        "intervention": started,
+        "remaining_before_intervention_sec": at_intervention,
+    })
     lab.record["change"] = {
         "name": "pal_revoked",
         "mechanism": "POST /admin/injectdata/pal_database_record",
@@ -1269,6 +1553,10 @@ def scenario_b(lab: Lab) -> None:
     lab.event("pal_revoked", persisted=persisted)
 
     b10 = heartbeat(lab, "B10", subject, ds, "AUTHORIZED")
+    timing = heartbeat_timing(lab.record)
+    lab.record["heartbeat_timing"].update(timing)
+    b10["experimental_request"] = timing["second_heartbeat_type"]
+    lab.save()
     final = lab.snapshot("after_heartbeat")
     sf = pal_state(final, ds)
     c1 = heartbeat(lab, "B12_control", control, dc, "AUTHORIZED")
@@ -1311,7 +1599,7 @@ def scenario_b(lab: Lab) -> None:
             control=c0, baseline="B3_register_subject")
     add_row(lab, "B10", {"http": 200, "sas": 500}, before=sb,
             after={"after_pal_update": su, "after_heartbeat": sf},
-            grant=sf["grant"], control=c1, baseline="B3_register_subject")
+            grant=sf["grant"], control=c1, baseline="B6")
 
 
 def resumption_probe(lab: Lab, subject: Client, step: str) -> dict[str, Any]:
@@ -1329,7 +1617,9 @@ def resumption_probe(lab: Lab, subject: Client, step: str) -> dict[str, Any]:
     errors: list[dict[str, Any]] = []
     try:
         sock = info(subject.stream, "socket")
-        session = sock.session if isinstance(sock, ssl.SSLSocket) else subject.tls_session
+        session = sock.session if isinstance(sock, ssl.SSLSocket) and sock.fileno() >= 0 else None
+        if session is None:
+            session = subject.tls_session
         if session is None:
             obs["unavailable_reason"] = "original TLS session unavailable"
         else:
@@ -1406,6 +1696,10 @@ def scenario_c(lab: Lab) -> None:
     staging.mkdir()
     original = lab.pki.crl_dir
     started = stamp()
+    lab.record["change"] = {
+        "name": "crl_updated", "started": started, "persisted": None,
+    }
+    lab.save()
     try:
         lab.pki.crl_dir = staging
         lab.pki.write_crl(revoked=True)
@@ -1493,17 +1787,404 @@ def scenario_c(lab: Lab) -> None:
     add_row(lab, "C13_control", "HTTP 200", control=c13)
 
 
+def connection_windows(record: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    result = {}
+    requests = record.get("requests") or []
+    for name, client, first, last, role in WINDOWS[record["scenario"]]:
+        logical = f"{record.get('run_id')}/subject" if client == "subject" else (
+            f"{record.get('run_id')}/control"
+        )
+        history = [r for r in requests if r.get("client") == logical]
+        start = next((i for i, r in enumerate(history) if r.get("step") == first), None)
+        end = None
+        if start is not None:
+            if last is None:
+                end = len(history) - 1
+            else:
+                end = next(
+                    (i for i in range(start, len(history)) if history[i].get("step") == last),
+                    None,
+                )
+        window = history[start:end + 1] if start is not None and end is not None else []
+        value = continuity(window)
+        if value is True and start:
+            base = history[start]
+            previous = history[start - 1]
+            if base.get("connection_classification") == "reused_connection":
+                if (
+                    endpoint_key(previous) != endpoint_key(base)
+                    or previous.get("server_closed_connection")
+                    or (
+                        previous.get("connection_id") and base.get("connection_id")
+                        and previous["connection_id"] != base["connection_id"]
+                    )
+                ):
+                    value = None
+        result[name] = {
+            "role": role, "from": first,
+            "to": last if last is not None else (history[-1].get("step") if history else None),
+            "confirmed": value, "status": continuity_label(value),
+            "complete": bool(window),
+            "request_ids": [r.get("request_id") for r in window],
+            "intermediate_probes": sum(bool(r.get("keepalive_probe")) for r in window[1:-1]),
+        }
+    return result
+
+
+def snapshot_state(record: dict[str, Any], name: str) -> dict[str, Any]:
+    return ((record.get("snapshots") or {}).get(name) or {}).get("state") or {}
+
+
+def recorded_pal_state(record: dict[str, Any], name: str, device: dict) -> dict[str, Any]:
+    state = snapshot_state(record, name)
+    if not state or not device:
+        return {"grant": {}, "pal": {}, "authorization": {}}
+    return pal_state(state, device)
+
+
+def heartbeat_timing(record: dict[str, Any]) -> dict[str, Any]:
+    requests = {r["step"]: r for r in record.get("requests") or []}
+    first, second = requests.get("B6"), requests.get("B10")
+    change = record.get("change") or {}
+    device = (record.get("devices") or {}).get("subject") or {}
+    before = recorded_pal_state(record, "before_change", device) if device else {}
+    initial = recorded_pal_state(record, "initial_heartbeat", device) if device else {}
+    grant = before.get("grant") or initial.get("grant") or {}
+    interval = (record.get("heartbeat_timing") or {}).get("heartbeat_interval_sec")
+    if interval is None and first:
+        interval = sas_item(first, "heartbeat").get("heartbeatInterval")
+
+    observed = None
+    if first and second and first.get("finished") and second.get("started"):
+        observed = (
+            second["started"]["monotonic_sec"] - first["finished"]["monotonic_sec"]
+        )
+    intervention = change.get("started")
+    before_remaining = (record.get("heartbeat_timing") or {}).get(
+        "remaining_before_intervention_sec"
+    )
+    if before_remaining is None and grant and intervention:
+        before_remaining = remaining_validity(grant, intervention["utc"])
+    decision_remaining = (
+        remaining_validity(grant, second["finished"]["utc"])
+        if grant and second and second.get("finished") else None
+    )
+
+    probes = {"subject": 0, "control": 0}
+    active = False
+    for r in record.get("requests") or []:
+        if r.get("step") == "B6":
+            active = True
+            continue
+        if r.get("step") == "B10":
+            break
+        if active and r.get("keepalive_probe"):
+            for name in probes:
+                if r.get("client") == f"{record.get('run_id')}/{name}":
+                    probes[name] += 1
+
+    def expired(values: dict | None) -> bool | None:
+        if not values:
+            return None
+        if any(v is not None and v <= 0 for v in values.values()):
+            return True
+        if any(v is None for v in values.values()):
+            return None
+        return False
+
+    return {
+        "server_heartbeat_interval_sec": interval,
+        "observed_interval_sec": observed,
+        "observed_interval_definition": "end of B6 response to start of B10 request",
+        "intervention": intervention,
+        "intervention_finished": change.get("finished"),
+        "remaining_before_intervention_sec": before_remaining,
+        "remaining_at_decision_sec": decision_remaining,
+        "intermediate_probes_subject": probes["subject"],
+        "intermediate_probes_control": probes["control"],
+        "intermediate_probes_total": sum(probes.values()),
+        "expired_before_intervention": expired(before_remaining),
+        "expired_at_decision": expired(decision_remaining),
+        "second_heartbeat_type": (
+            "early_experimental_heartbeat"
+            if observed is not None and interval is not None and observed < interval
+            else ("not_observed" if second is None else "experimental_heartbeat")
+        ),
+        "scope": "functional authorization experiment; not a WInnForum timing conformance test",
+    }
+
+
+def scientific_observations(record: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Evaluate each observed decision independently, including partial executions."""
+    scenario = record["scenario"]
+    requests = {r["step"]: r for r in record.get("requests") or []}
+    windows = connection_windows(record)
+    certs = record.get("certificates") or {}
+    subject = (certs.get("client") or {}).get("sha1", "")
+    control = (certs.get("control") or {}).get("sha1", "")
+    change = record.get("change") or {}
+    result: dict[str, dict[str, Any]] = {}
+
+    def add(step: str, expected: Any, matched: bool, reasons: list[str],
+            window: str | None = None) -> None:
+        obs = requests.get(step)
+        if obs is None:
+            return
+        reasons = list(reasons)
+        same = None
+        if window:
+            same = windows[window]["confirmed"]
+            if same is not True:
+                reasons.append(f"continuity {window}: {windows[window]['status']}")
+        if (
+            step != "C12" and obs.get("http_status") is None
+            and obs.get("outcome") in (
+                "timeout", "transport_error", "connection_refused",
+                "server_unavailable", "insufficient_evidence",
+            )
+        ):
+            reasons.append(f"no HTTP response at {step}: {obs.get('outcome')}")
+        if (obs.get("http_status") or 0) >= 500:
+            classification = "system_failure"
+            reasons.append(f"HTTP server error at {step}")
+        elif reasons:
+            classification = "inconclusive"
+        elif matched:
+            classification = "expected_behavior"
+        else:
+            classification = "unexpected_behavior"
+        result[step] = {
+            "classification": classification,
+            "expected": expected,
+            "observed": {
+                k: obs.get(k) for k in ("outcome", "http_status", "sas_response_code")
+            },
+            "request_id": obs.get("request_id"),
+            "window": window,
+            "same_connection_confirmed": same,
+            "reasons": reasons,
+        }
+
+    base_reasons = [] if change.get("persisted") else [
+        "intervention persistence was not confirmed"
+    ]
+
+    if scenario == "A":
+        if "A8" in requests:
+            reasons = list(base_reasons)
+            if not subject or not peer_ok(requests.get("A5", {}), subject):
+                reasons.append("authorized baseline A5 was not confirmed")
+            add("A8", "HTTP 403 Peer SAS not authorized",
+                peer_denied(requests["A8"]), reasons, "A5_A8")
+        if "A11" in requests:
+            reasons = []
+            restored = snapshot_state(record, "after_restore")
+            if not restored or not subject or subject not in peers(restored):
+                reasons.append("restoration persistence was not confirmed")
+            add("A11", "HTTP 200", bool(subject) and peer_ok(requests["A11"], subject),
+                reasons, "A8_A11")
+
+    elif scenario == "B":
+        device = (record.get("devices") or {}).get("subject") or {}
+        before = recorded_pal_state(record, "before_change", device) if device else {}
+        updated = recorded_pal_state(record, "after_change", device) if device else {}
+        final_state = snapshot_state(record, "after_heartbeat")
+        final = recorded_pal_state(record, "after_heartbeat", device)
+        timing = heartbeat_timing(record)
+        reasons = list(base_reasons)
+        if not sas_ok(requests.get("B6", {})):
+            reasons.append("authorized baseline B6 was not confirmed")
+        grant_before = before.get("grant") or {}
+        if not device or not pal_bound(grant_before, device.get("pal_id"), device.get("cbsd_id")):
+            reasons.append("PAL binding before intervention was not confirmed")
+        if timing["expired_before_intervention"] is not False:
+            reasons.append("validity before intervention expired or is unknown")
+        if timing["expired_at_decision"] is not False:
+            reasons.append("validity at subsequent decision expired or is unknown")
+        reasons.extend(record.get("confounders") or [])
+
+        if updated and updated.get("grant", {}).get("terminated"):
+            kind = grant_termination_kind(updated["grant"])
+            result["B8"] = {
+                "classification": (
+                    "expected_behavior" if kind == "revocation" and change.get("persisted")
+                    and timing["expired_before_intervention"] is False
+                    else "inconclusive" if (
+                        timing["expired_before_intervention"] is not False
+                        or not change.get("persisted")
+                    )
+                    else "unexpected_behavior"
+                ),
+                "expected": "Grant terminated during PAL update with AUTHORIZATION_REVOKED",
+                "observed": {
+                    "termination_phase": "during_pal_update",
+                    "termination_kind": kind,
+                    "termination_reason": updated["grant"].get("termination_reason"),
+                },
+                "window": None, "same_connection_confirmed": None, "reasons": [],
+            }
+
+        if "B10" in requests:
+            hb = requests["B10"]
+            final_grant = final.get("grant") or {}
+            if not final_grant:
+                reasons.append("Grant state after subsequent heartbeat was not collected")
+            if any(
+                grant_termination_kind(g) == "expiration"
+                for g in (grant_before, updated.get("grant") or {}, final_grant)
+            ):
+                reasons.append("natural expiration observed; result cannot establish PAL revocation")
+            matched = (
+                sas_ok(hb, 500)
+                and grant_termination_kind(final_grant) == "revocation"
+                and not final_grant.get("authorized")
+                and bool(device)
+                and pal_bound(final_grant, device.get("pal_id"), device.get("cbsd_id"))
+            )
+            # An observed unexpected SAS/HTTP decision remains observable even if
+            # the subsequent database snapshot could not be collected.
+            if not final_grant and hb.get("http_status") is not None and not sas_ok(hb, 500):
+                reasons = [
+                    r for r in reasons
+                    if r != "Grant state after subsequent heartbeat was not collected"
+                ]
+            add("B10", {"http": 200, "sas": 500}, matched, reasons, "B6_B10")
+
+    elif scenario == "C":
+        if "C7" in requests:
+            reasons = list(base_reasons)
+            if not change.get("server_process_unchanged"):
+                reasons.append("server process changed during the CRL file update")
+            if not subject or not peer_ok(requests.get("C3", {}), subject):
+                reasons.append("authorized baseline C3 was not confirmed")
+            add("C7", "HTTP 200", bool(subject) and peer_ok(requests["C7"], subject),
+                reasons, "C3_C7")
+
+        if "C8" in requests:
+            c8 = requests["C8"]
+            reasons = list(base_reasons)
+            if not change.get("server_process_unchanged"):
+                reasons.append("server process changed during the CRL file update")
+            new = (
+                c8.get("tcp_connections_started") == 1
+                and c8.get("tls_handshakes_completed") == 1
+            )
+            if c8.get("outcome") == "ok" and (
+                not new or c8.get("session_resumed") is None
+            ):
+                reasons.append("new TLS handshake information unavailable for C8")
+            add("C8", "new TLS handshake; HTTP 200",
+                bool(subject) and peer_ok(c8, subject) and new
+                and c8.get("session_resumed") is False,
+                reasons)
+
+        if "C12" in requests:
+            c12 = requests["C12"]
+            reasons = list(base_reasons)
+            generations = record.get("generations") or []
+            updated_crl = ((record.get("crls") or {}).get("updated") or {}).get("sha256")
+            if (
+                len(generations) < 2 or not updated_crl
+                or generations[-1].get("crl_sha256_available_at_startup") != updated_crl
+            ):
+                reasons.append("updated CRL availability for restarted server was not confirmed")
+            if c12.get("outcome") not in ("certificate_revoked", "ok"):
+                reasons.append(
+                    "post-restart failure does not specifically demonstrate revocation: "
+                    f"{c12.get('outcome')}"
+                )
+            add("C12", "TLS certificate revoked",
+                c12.get("outcome") == "certificate_revoked", reasons)
+
+    controls = {
+        "A": ("A9_control", "A11_control"),
+        "B": ("B12_control",),
+        "C": ("C9_control", "C13_control"),
+    }[scenario]
+    for step in controls:
+        if step in requests:
+            obs = requests[step]
+            matched = (
+                sas_ok(obs) if scenario == "B"
+                else bool(control) and peer_ok(obs, control)
+            )
+            add(step, "positive control authorized", matched, [])
+    return result
+
+
+CRITICAL_STEPS = {
+    "A": ("A4", "A5", "A8", "A11", "A5_control", "A9_control", "A11_control"),
+    "B": ("B6", "B10", "B6_control", "B12_control"),
+    "C": ("C3", "C4_control", "C7", "C8", "C9_control", "C12", "C13_control"),
+}
+POST_INTERVENTION = {
+    "A": ("A8", "A9_control", "A10_restore_peer", "A11", "A11_control"),
+    "B": ("B8_revoke_pal", "B10", "B12_control"),
+    "C": ("C7", "C8", "C9_resumption", "C9_control", "C12",
+          "C12_resumption", "C13_control"),
+}
+
+
+def has_intervention_evidence(record: dict[str, Any]) -> bool:
+    scenario = record.get("scenario")
+    if scenario not in POST_INTERVENTION:
+        return False
+    steps = POST_INTERVENTION[scenario]
+    requests = record.get("requests") or []
+    for r in requests:
+        if r.get("step") not in steps:
+            continue
+        if r.get("step") in ("A10_restore_peer", "B8_revoke_pal"):
+            if (r.get("http_status") or 0) >= 500:
+                return True
+            continue
+        return True
+    snapshots = record.get("snapshots") or {}
+    change = record.get("change") or {}
+    return bool(
+        change.get("persisted") or change.get("started")
+        or "after_change" in snapshots
+    )
+
+
 def classify_run(record: dict[str, Any]) -> tuple[str, list[str]]:
     failure = record.get("failure")
-    if failure:
-        return failure["classification"], [failure["message"]]
     scenario = record["scenario"]
-    critical = {
-        "A": ("A4", "A5", "A8", "A11", "A5_control", "A9_control", "A11_control"),
-        "B": ("B6", "B10", "B6_control", "B12_control"),
-        "C": ("C3", "C4_control", "C7", "C8", "C9_control", "C12", "C13_control"),
-    }[scenario]
     requests = {r["step"]: r for r in record.get("requests", [])}
+    detailed = any(r.get("client") for r in record.get("requests", []))
+    observations = scientific_observations(record) if detailed else {}
+
+    if failure:
+        system = [
+            r["step"] for r in record.get("requests", [])
+            if (r.get("http_status") or 0) >= 500
+            and (
+                r["step"] in CRITICAL_STEPS[scenario]
+                or r["step"] in POST_INTERVENTION[scenario]
+            )
+        ]
+        if not has_intervention_evidence(record) and not system:
+            return failure["classification"], [failure["message"]]
+        unexpected = [
+            step for step, obs in observations.items()
+            if obs["classification"] == "unexpected_behavior"
+        ]
+        if failure["classification"] == "system_failure" or system:
+            return "system_failure", [failure["message"]] + [
+                f"HTTP server error at {step}" for step in system
+            ] + [
+                f"unexpected behavior observed at {step}" for step in unexpected
+            ]
+        if unexpected:
+            return "unexpected_behavior", [
+                f"unexpected behavior observed at {step}" for step in unexpected
+            ] + [failure["message"]]
+        return "inconclusive", [
+            "partial observation retained after interrupted or failed execution",
+            failure["message"],
+        ]
+
+    critical = CRITICAL_STEPS[scenario]
     missing = [s for s in critical if s not in requests]
     server_errors = [
         s for s in critical if s in requests and (requests[s].get("http_status") or 0) >= 500
@@ -1514,7 +2195,12 @@ def classify_run(record: dict[str, Any]) -> tuple[str, list[str]]:
         return "inconclusive", [f"missing observation: {s}" for s in missing]
 
     reasons = list(record.get("confounders") or [])
-    if record.get("continuity") is not True:
+    if detailed:
+        windows = connection_windows(record)
+        for name, window in windows.items():
+            if window["role"] == "critical" and window["confirmed"] is not True:
+                reasons.append(f"continuity {name}: {window['status']}")
+    elif record.get("continuity") is not True:
         reasons.append("continuity of the original TCP/TLS connection was not confirmed")
     change = record.get("change") or {}
     if not change.get("persisted"):
@@ -1531,6 +2217,14 @@ def classify_run(record: dict[str, Any]) -> tuple[str, list[str]]:
         if c8.get("outcome") == "ok" and c8.get("session_resumed") is None:
             reasons.append("session resumption information unavailable for new connection")
     if reasons:
+        unexpected = [
+            step for step, obs in observations.items()
+            if obs["classification"] == "unexpected_behavior"
+        ]
+        if unexpected:
+            return "unexpected_behavior", [
+                f"unexpected behavior observed at {step}" for step in unexpected
+            ] + reasons
         return "inconclusive", reasons
     checks = record.get("checks") or {}
     if not checks:
@@ -1539,6 +2233,186 @@ def classify_run(record: dict[str, Any]) -> tuple[str, list[str]]:
     if different:
         return "unexpected_behavior", different
     return "expected_behavior", []
+
+
+def finalize_evidence(record: dict[str, Any]) -> None:
+    """Derive independent execution, scientific and resume metadata."""
+    scenario = record["scenario"]
+    requests = {r["step"]: r for r in record.get("requests") or []}
+    windows = connection_windows(record)
+    observations = scientific_observations(record)
+    critical = CRITICAL_STEPS[scenario]
+    missing = [step for step in critical if step not in requests]
+    failure = record.get("failure")
+
+    record["connection_windows"] = windows
+    record["continuity_global"] = next(
+        w["confirmed"] for w in windows.values() if w["role"] == "global"
+    )
+    record["scientific_observations"] = observations
+    if scenario == "C":
+        record["new_connection_checks"] = {
+            step: {
+                k: requests[step].get(k) for k in (
+                    "connection_classification", "tcp_connections_started",
+                    "tls_handshakes_completed", "session_resumed",
+                    "server_generation", "outcome", "http_status",
+                )
+            }
+            for step in ("C8", "C9_resumption", "C12", "C12_resumption", "C13_control")
+            if step in requests
+        }
+    if scenario == "B":
+        timing = heartbeat_timing(record)
+        record.setdefault("heartbeat_timing", {}).update(timing)
+        device = (record.get("devices") or {}).get("subject") or {}
+        if device and "termination" not in record:
+            before = recorded_pal_state(record, "before_change", device)["grant"]
+            updated = recorded_pal_state(record, "after_change", device)["grant"]
+            final = recorded_pal_state(record, "after_heartbeat", device)["grant"]
+            if before and updated:
+                last = final or updated
+                record["termination"] = {
+                    "phase": termination_phase(before, updated, final),
+                    "kind": grant_termination_kind(last),
+                    "reason": last.get("termination_reason"),
+                }
+
+    classification, reasons = classify_run(record)
+    retained = (
+        has_intervention_evidence(record)
+        if failure else classification in COMPLETED
+    )
+    # A system failure observed during preparation remains retained, as before.
+    if failure and (
+        failure.get("classification") == "system_failure"
+        or classification == "system_failure"
+    ):
+        retained = True
+
+    if failure:
+        harness_status = (
+            "interrupted" if failure["classification"] == "interrupted" else "failed"
+        )
+    else:
+        harness_status = "completed"
+
+    if not missing and not failure:
+        coverage = "complete"
+    elif has_intervention_evidence(record):
+        coverage = "partial"
+    else:
+        coverage = "not_observed"
+
+    follow_up = {
+        "A": ("A9_control", "A10_restore_peer", "A11", "A11_control"),
+        "B": ("B12_control",),
+        "C": ("C8", "C9_control", "C12", "C13_control"),
+    }[scenario]
+    record["execution"] = {
+        "harness_status": harness_status,
+        "failure": failure,
+        "secondary_failures": list(record.get("secondary_failures") or []),
+    }
+    individual = [obs["classification"] for obs in observations.values()]
+    if "system_failure" in individual:
+        scientific = "system_failure"
+    elif "unexpected_behavior" in individual:
+        scientific = "unexpected_behavior"
+    elif individual and all(c == "expected_behavior" for c in individual):
+        scientific = "expected_behavior"
+    elif "expected_behavior" in individual:
+        scientific = "partially_confirmed"
+    else:
+        scientific = "inconclusive" if individual else "not_observed"
+    record["scientific_result"] = {
+        "classification": classification,
+        "observed_decisions": scientific,
+        "coverage": "complete" if not missing and not failure else (
+            "partial" if has_intervention_evidence(record) else "not_observed"
+        ),
+    }
+    record["coverage"] = {
+        "status": coverage,
+        "missing_steps": missing,
+        "follow_up": {
+            step: "observed" if step in requests else "incomplete"
+            for step in follow_up
+        },
+    }
+    if scenario == "A":
+        restored = snapshot_state(record, "after_restore")
+        record["coverage"]["restoration"] = (
+            "complete" if restored and "A11" in requests else "incomplete"
+        )
+    record["resume"] = {
+        "eligible": not retained,
+        "reason": (
+            "no post-intervention observation; explicit resume may retry"
+            if not retained else "observed evidence is retained and will not be replaced"
+        ),
+    }
+    record["artifact_integrity"] = {
+        "status": "recorded",
+        "cleanup_completed": bool(record.get("cleanup_completed")),
+    }
+    record["classification"] = classification
+    record["classification_reasons"] = reasons
+
+    existing = {row["step"]: row for row in record.get("rows") or []}
+    for step, obs in observations.items():
+        if step not in existing:
+            request = requests.get(step, {})
+            row = {
+                "scenario": scenario, "repetition": record.get("repetition"),
+                "run_id": record.get("run_id"), "step": step,
+                "change_event": (record.get("change") or {}).get("name"),
+                "state_before": snapshot_state(record, "before_change") or None,
+                "state_after": snapshot_state(record, "after_change") or None,
+                "same_connection_confirmed": obs.get("same_connection_confirmed"),
+                "connection_classification": request.get("connection_classification"),
+                "new_handshake_observed": request.get("new_handshake_observed"),
+                "session_resumption": request.get("session_resumed"),
+                "http_status": request.get("http_status"),
+                "sas_response_code": request.get("sas_response_code"),
+                "grant_state": None, "positive_control": None,
+                "expected_result": obs.get("expected"),
+                "observed_result": obs.get("observed"),
+            }
+            if scenario == "B" and record.get("devices"):
+                device = record["devices"]["subject"]
+                for name in ("after_heartbeat", "after_change", "before_change"):
+                    state = snapshot_state(record, name)
+                    if state:
+                        row["grant_state"] = pal_state(state, device)["grant"]
+                        break
+            record.setdefault("rows", []).append(row)
+            existing[step] = row
+
+    for row in record.get("rows") or []:
+        step = row["step"]
+        window = STEP_WINDOWS.get(step)
+        if window:
+            row["same_connection_confirmed"] = windows[window]["confirmed"]
+        row.update({
+            "continuity_window": window,
+            "continuity_status": windows[window]["status"] if window else None,
+            "global_continuity": continuity_label(record["continuity_global"]),
+            "connection_windows": {
+                name: {"role": w["role"], "status": w["status"]}
+                for name, w in windows.items()
+            },
+            "observation_classification": (
+                observations[step]["classification"] if step in observations else None
+            ),
+            "harness_status": harness_status,
+            "observation_coverage": coverage,
+            "resume_eligible": not retained,
+            "artifact_integrity": record["artifact_integrity"]["status"],
+        })
+        if scenario == "B":
+            row["heartbeat_timing"] = heartbeat_timing(record)
+
 
 
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
@@ -1564,7 +2438,20 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         "script_sha256": {p: sha256_file(ROOT / p) for p in (*SCRIPT_FILES, *CORE_FILES)},
         "retry_policy": (
             "explicit resume retries only preparation failures, harness failures and "
-            "interruptions; all completed observations are retained"
+            "interruptions without intervention evidence; all completed and partial "
+            "intervention observations are retained together with every previous attempt"
+        ),
+        "analysis_version": 2,
+        "continuity_windows": {
+            scenario: [
+                {"name": name, "client": client, "from": first, "to": last, "role": role}
+                for name, client, first, last, role in windows
+            ]
+            for scenario, windows in WINDOWS.items()
+        },
+        "heartbeat_mode": (
+            "early experimental heartbeat for functional authorization testing; "
+            "not a WInnForum timing conformance test"
         ),
     }
 
@@ -1576,12 +2463,44 @@ def load_attempts(out: Path) -> list[tuple[Path, dict[str, Any]]]:
 def retained_attempts(attempts: list[tuple[Path, dict[str, Any]]]) -> dict[str, dict]:
     retained: dict[str, dict] = {}
     for _, record in attempts:
-        if record.get("classification") in COMPLETED:
+        keep = (
+            record.get("classification") in COMPLETED
+            or (record.get("resume") or {}).get("eligible") is False
+            or has_intervention_evidence(record)
+            or (
+                record.get("scenario") in CRITICAL_STEPS
+                and any(
+                    (r.get("http_status") or 0) >= 500
+                    and r.get("step") in CRITICAL_STEPS[record["scenario"]]
+                    for r in record.get("requests") or []
+                )
+            )
+        )
+        if keep:
             key = record["key"]
             if key in retained:
                 raise ValueError(f"multiple completed observations for {key}")
             retained[key] = record
     return retained
+
+
+def attempt_history(attempts: list[tuple[Path, dict[str, Any]]]) -> list[dict[str, Any]]:
+    retained_ids = {r.get("run_id") for r in retained_attempts(attempts).values()}
+    return [
+        {
+            "key": record.get("key"),
+            "run_id": record.get("run_id"),
+            "file": f"attempts/{path.name}",
+            "sha256": sha256_file(path),
+            "classification": record.get("classification"),
+            "harness_status": (record.get("execution") or {}).get(
+                "harness_status", record.get("status")
+            ),
+            "coverage": (record.get("coverage") or {}).get("status"),
+            "retained": record.get("run_id") in retained_ids,
+        }
+        for path, record in attempts
+    ]
 
 
 def persist(out: Path, plan: dict[str, Any]) -> dict[str, dict]:
@@ -1596,14 +2515,27 @@ def persist(out: Path, plan: dict[str, Any]) -> dict[str, dict]:
                 continue
             record = candidates[-1]
         if record.get("rows"):
-            rows.extend({**r, "classification": record["classification"]} for r in record["rows"])
+            current = [{**r, "classification": record["classification"]} for r in record["rows"]]
         else:
-            rows.append({
+            current = [{
                 "scenario": record["scenario"], "repetition": record["repetition"],
                 "run_id": record["run_id"], "step": "incomplete",
                 "classification": record.get("classification"),
                 "observed_result": record.get("failure"),
-            })
+            }]
+        history = [
+            r["run_id"] for _, r in attempts if r.get("key") == item["key"]
+        ]
+        windows = record.get("connection_windows") or {}
+        for row in current:
+            row["attempt_history"] = history
+            row["attempt_count"] = len(history)
+            if record.get("scenario") in WINDOWS:
+                for name, _, _, _, _ in WINDOWS[record["scenario"]]:
+                    row[f"continuity_{name}"] = (
+                        windows[name]["status"] if name in windows else None
+                    )
+        rows.extend(current)
     write_csv(out / "summary.csv", rows, FIELDS)
     return retained
 
@@ -1631,6 +2563,11 @@ def verify_complete(out: Path, plan: dict[str, Any]) -> None:
     manifest = read_json(out / "manifest.json")
     if manifest.get("status") != "completed":
         raise ValueError("campaign manifest is not completed")
+    if "attempt_history" in manifest or frozen.get("analysis_version") == 2:
+        if manifest.get("attempt_history") != attempt_history(attempts):
+            raise ValueError("attempt artifacts differ from the recorded manifest")
+        if manifest.get("summary_sha256") != sha256_file(out / "summary.csv"):
+            raise ValueError("summary.csv differs from the recorded manifest")
     for path in out.rglob("*"):
         if path.is_file() and path.suffix in (".json", ".csv"):
             content = path.read_text(encoding="utf-8")
@@ -1655,16 +2592,24 @@ def cleanup_previous(out: Path) -> None:
                     errors.append(str(exc))
         if errors:
             raise ValueError(f"cannot clean previous attempt {record['run_id']}: {errors}")
-        if record.get("status") == "running":
-            record.update({
-                "status": "finished", "classification": "interrupted",
-                "failure": {"classification": "interrupted",
-                            "message": "previous process ended before finalizing the attempt"},
-                "finished": stamp(),
-            })
+        was_running = record.get("status") == "running"
+        if was_running:
+            interruption = {
+                "classification": "interrupted",
+                "message": "previous process ended before finalizing the attempt",
+            }
+            if record.get("failure"):
+                record.setdefault("secondary_failures", []).append(interruption)
+            else:
+                record["failure"] = interruption
+            record.update({"status": "finished", "finished": stamp()})
         if record.get("cleanup_errors"):
             record["cleanup_recovered"] = True
         record["cleanup_completed"] = True
+        if was_running:
+            finalize_evidence(record)
+        elif "artifact_integrity" in record:
+            record["artifact_integrity"]["cleanup_completed"] = True
         save_json(path, record)
 
 
@@ -1708,14 +2653,36 @@ def run_repetition(lab: Lab) -> bool:
         except KeyboardInterrupt:
             interrupted = True
             errors = ["cleanup interrupted"]
+            record.setdefault("secondary_failures", []).append({
+                "classification": "interrupted", "message": "cleanup interrupted",
+            })
         except Exception as exc:  # noqa: BLE001
-            errors = [f"{type(exc).__name__}: {exc}"]
-        record["cleanup_errors"] = errors
+            errors = [redact(f"{type(exc).__name__}: {exc}")]
+        record["cleanup_errors"] = [redact(e) for e in errors]
         record["cleanup_completed"] = not errors
-        classification, reasons = classify_run(record)
+        try:
+            finalize_evidence(record)
+        except Exception as exc:  # noqa: BLE001
+            # Keep the raw evidence and prevent automatic replacement of observations.
+            record["analysis_error"] = redact(f"{type(exc).__name__}: {exc}")
+            keep = has_intervention_evidence(record) or (
+                (record.get("failure") or {}).get("classification") == "system_failure"
+            )
+            record["classification"] = (
+                "inconclusive" if keep or not record.get("failure")
+                else record["failure"]["classification"]
+            )
+            record["classification_reasons"] = [record["analysis_error"]]
+            record["resume"] = {
+                "eligible": not (keep or not record.get("failure")),
+                "reason": "evidence analysis failed; raw evidence preserved",
+            }
+            record["artifact_integrity"] = {
+                "status": "analysis_failed",
+                "cleanup_completed": not errors,
+            }
         record.update({
-            "status": "finished", "classification": classification,
-            "classification_reasons": reasons, "finished": stamp(),
+            "status": "finished", "finished": stamp(),
             "duration_sec": time.monotonic() - started,
         })
         lab.save()
@@ -1757,10 +2724,17 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
 
     def finish(status: str, code: int) -> int:
         retained = persist(out, plan)
+        attempts = load_attempts(out)
         invocation.update({"finished": stamp(), "status": status})
         manifest.update({
             "status": status, "retained_runs": len(retained),
-            "attempt_count": len(load_attempts(out)),
+            "attempt_count": len(attempts),
+            "attempt_history": attempt_history(attempts),
+            "summary_sha256": sha256_file(out / "summary.csv"),
+            "partial_runs": sum(
+                (r.get("coverage") or {}).get("status") == "partial"
+                for r in retained.values()
+            ),
         })
         save_json(manifest_path, manifest)
         return code
@@ -1780,10 +2754,14 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
             if item["key"] in retained:
                 continue
             run_id = new_run_id()
-            sequence = len(load_attempts(out)) + 1
+            attempts = load_attempts(out)
+            sequence = len(attempts) + 1
             path = out / "attempts" / f"{sequence:04d}_{item['key']}_{run_id}.json"
             record = {
                 **item, "run_id": run_id, "status": "running",
+                "previous_attempts": [
+                    r["run_id"] for _, r in attempts if r.get("key") == item["key"]
+                ],
                 "classification": "interrupted", "started": stamp(),
                 "commit": commit, "image_id": image_id,
                 "plan_sha256": plan["plan_sha256"],
@@ -1797,7 +2775,11 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
             print(f"{item['key']} {record['classification']}", flush=True)
             if interrupted:
                 return finish("interrupted", 130)
-            if record["cleanup_errors"] or record["classification"] in RETRYABLE:
+            if (
+                record["cleanup_errors"] or record["classification"] in RETRYABLE
+                or (record.get("failure") or {}).get("classification") in RETRYABLE
+                or record.get("analysis_error")
+            ):
                 return finish("incomplete", 2)
     except KeyboardInterrupt:
         return finish("interrupted", 130)

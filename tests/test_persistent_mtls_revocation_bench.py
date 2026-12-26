@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import csv
+import shutil
 import json
 import subprocess
 import sys
@@ -481,6 +483,498 @@ class CleanupTests(unittest.TestCase):
                     bench.remove_temp(str(foreign), "run")
             self.assertFalse(owned.exists())
             self.assertTrue(foreign.exists())
+
+
+class LaboratoryPkiTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.record = {
+            "run_id": "pki-test", "temporary_directories": [],
+        }
+        self.lab = bench.Lab(
+            self.record, Path(self.tmp.name) / "record.json", "image",
+        )
+        self.lab.prepare_pki()
+        self.addCleanup(shutil.rmtree, self.lab.certs, ignore_errors=True)
+
+    def validate(self):
+        return bench.validate_pki(self.lab.certs, self.record["certificates"])
+
+    def assert_rejected(self, filename):
+        with self.assertRaises(bench.Stop) as caught:
+            self.validate()
+        self.assertEqual(caught.exception.classification, "preparation_failure")
+        message = str(caught.exception)
+        self.assertIn(filename, message)
+        self.assertNotIn("BEGIN", message)
+
+    def test_prepared_certificates_match_private_keys(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+
+        for name in ("server", "client", "control", "domain_proxy"):
+            with self.subTest(identity=name):
+                key_path = self.lab.certs / f"{name}.key"
+                data = key_path.read_bytes()
+                self.assertIn(b"PRIVATE KEY-----", data)
+                self.assertNotIn(b"-----BEGIN CERTIFICATE-----", data)
+                key = serialization.load_pem_private_key(data, password=None)
+                cert = x509.load_pem_x509_certificate(
+                    (self.lab.certs / f"{name}.cert").read_bytes()
+                )
+                encoding = (serialization.Encoding.DER,
+                            serialization.PublicFormat.SubjectPublicKeyInfo)
+                self.assertEqual(
+                    key.public_key().public_bytes(*encoding),
+                    cert.public_key().public_bytes(*encoding),
+                )
+                self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.lab.certs.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(self.validate()["valid"])
+        stored = self.lab.path.read_text(encoding="utf-8")
+        self.assertNotIn("PRIVATE KEY", stored)
+        self.assertEqual(
+            self.record["pki_validation"]["admin_certificate_sha256"],
+            self.record["certificates"]["domain_proxy"]["sha256"],
+        )
+
+    def test_certificate_written_as_private_key_is_rejected(self):
+        for name in ("control", "domain_proxy"):
+            with self.subTest(identity=name):
+                path = self.lab.certs / f"{name}.key"
+                original = path.read_bytes()
+                try:
+                    path.write_bytes((self.lab.certs / f"{name}.cert").read_bytes())
+                    self.assert_rejected(f"{name}.key")
+                finally:
+                    path.write_bytes(original)
+
+    def test_private_key_of_another_certificate_is_rejected(self):
+        path = self.lab.certs / "control.key"
+        path.write_bytes((self.lab.certs / "client.key").read_bytes())
+        self.assert_rejected("control.key")
+
+    def test_missing_server_file_and_initial_crl_are_rejected(self):
+        for filename in ("server.cert", "server.key", "ca.cert", "crl/ca.crl.pem"):
+            with self.subTest(filename=filename):
+                path = self.lab.certs / filename
+                original = path.read_bytes()
+                try:
+                    path.unlink()
+                    with self.assertRaises(bench.Stop):
+                        self.validate()
+                finally:
+                    path.write_bytes(original)
+                    if filename.endswith(".key"):
+                        path.chmod(0o600)
+
+    def test_expired_certificate_and_changed_admin_fingerprint_are_rejected(self):
+        future = datetime.now(timezone.utc) + timedelta(days=2)
+        with mock.patch.object(bench, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = future
+            with self.assertRaisesRegex(bench.Stop, "validity"):
+                self.validate()
+        self.record["certificates"]["domain_proxy"]["sha256"] = "00"
+        self.assert_rejected("domain_proxy.cert")
+
+
+class ObservationPreservationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.object(bench, "Client", FakeClient)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.root = Path(self.tmp.name)
+        self.count = 0
+
+    def lab(self, scenario):
+        self.count += 1
+        directory = self.root / f"lab{self.count}"
+        directory.mkdir()
+        lab = FakeLab(scenario, directory)
+        lab.record["key"] = f"{scenario}001"
+        lab.container_id = "container"
+        lab.prepare_pki = lambda: None
+        lab.start = lambda: None
+        lab.cleanup = lambda: []
+        return lab
+
+    def finish(self, lab, scenario_function):
+        with mock.patch.object(bench, f"scenario_{lab.record['scenario'].lower()}",
+                               side_effect=scenario_function):
+            return bench.run_repetition(lab)
+
+    def fail_at(self, lab, step, error):
+        original = lab.observe
+
+        def observe(current, *args, **kwargs):
+            if current == step:
+                raise error
+            return original(current, *args, **kwargs)
+
+        lab.observe = observe
+
+    def reconnect(self, record, client, from_step, through_step=None):
+        active = False
+        first = True
+        for request in record["requests"]:
+            if request.get("client") != f"{record['run_id']}/{client}":
+                continue
+            if request["step"] == from_step:
+                active = True
+            if active:
+                request["local_address"] = ["127.0.0.1", 45000]
+                request["socket_inode"] = 999
+                request["transport_id"] = "second-transport"
+                request["connection_id"] = "second-connection"
+                request["tcp_connections_started"] = int(first)
+                request["tls_handshakes_started"] = int(first)
+                request["tls_handshakes_completed"] = int(first)
+                request["connection_classification"] = (
+                    "automatic_reconnection" if first else "reused_connection"
+                )
+                first = False
+            if through_step and request["step"] == through_step:
+                break
+
+    def test_unexpected_behavior_before_harness_exception_is_preserved(self):
+        lab = self.lab("A")
+        lab.overrides["A8"] = {
+            "http_status": 200,
+            "body": {"status": "ok", "peerCertificateHash": "CLIENT"},
+        }
+        self.fail_at(lab, "A9_control", RuntimeError("later collection failed"))
+        self.finish(lab, bench.scenario_a)
+        record = lab.record
+        self.assertEqual(record["classification"], "unexpected_behavior")
+        self.assertEqual(
+            record["scientific_observations"]["A8"]["classification"],
+            "unexpected_behavior",
+        )
+        self.assertEqual(record["execution"]["harness_status"], "failed")
+        self.assertEqual(record["coverage"]["status"], "partial")
+        self.assertFalse(record["resume"]["eligible"])
+        self.assertEqual(
+            bench.retained_attempts([(Path("a.json"), record)])["A001"]["run_id"],
+            record["run_id"],
+        )
+
+    def test_unexpected_sas_response_before_snapshot_failure_is_preserved(self):
+        lab = self.lab("B")
+        lab.overrides["B10"] = {
+            "http_status": 200,
+            "body": {"heartbeatResponse": [{"response": {"responseCode": 0}}]},
+        }
+        original = lab.snapshot
+
+        def snapshot(name):
+            if name == "after_heartbeat":
+                raise RuntimeError("snapshot failed")
+            return original(name)
+
+        lab.snapshot = snapshot
+        self.finish(lab, bench.scenario_b)
+        self.assertEqual(lab.record["classification"], "unexpected_behavior")
+        self.assertEqual(
+            lab.record["scientific_observations"]["B10"]["observed"]["sas_response_code"],
+            0,
+        )
+
+    def test_system_failure_followed_by_external_interruption(self):
+        lab = self.lab("A")
+        lab.overrides["A8"] = {"http_status": 500, "body": {"detail": "error"}}
+        self.fail_at(lab, "A9_control", KeyboardInterrupt())
+        self.assertTrue(self.finish(lab, bench.scenario_a))
+        self.assertEqual(lab.record["classification"], "system_failure")
+        self.assertEqual(lab.record["execution"]["harness_status"], "interrupted")
+        self.assertEqual(
+            lab.record["scientific_observations"]["A8"]["classification"],
+            "system_failure",
+        )
+        self.assertFalse(lab.record["resume"]["eligible"])
+
+        second = self.lab("A")
+        original = bench.scenario_a
+
+        def system_failure(current):
+            original(current)
+            raise bench.Stop("system_failure", "server stopped")
+
+        second.cleanup = mock.Mock(side_effect=KeyboardInterrupt())
+        self.assertTrue(self.finish(second, system_failure))
+        self.assertEqual(second.record["classification"], "system_failure")
+        self.assertEqual(second.record["failure"]["classification"], "system_failure")
+        self.assertEqual(
+            second.record["execution"]["secondary_failures"][0]["classification"],
+            "interrupted",
+        )
+
+    def test_partial_intervention_preserves_confirmed_removal(self):
+        lab = self.lab("A")
+        self.fail_at(lab, "A11", RuntimeError("restoration check interrupted"))
+        self.finish(lab, bench.scenario_a)
+        record = lab.record
+        self.assertEqual(record["classification"], "inconclusive")
+        self.assertEqual(record["coverage"]["status"], "partial")
+        self.assertEqual(record["coverage"]["restoration"], "incomplete")
+        self.assertEqual(
+            record["scientific_observations"]["A8"]["classification"],
+            "expected_behavior",
+        )
+        self.assertEqual(record["connection_windows"]["A5_A8"]["status"], "confirmed")
+        self.assertEqual(
+            record["connection_windows"]["A8_A11"]["status"], "insufficient_evidence",
+        )
+        self.assertIn("A11", record["coverage"]["missing_steps"])
+        self.assertFalse(record["resume"]["eligible"])
+        self.assertIn("A8", [row["step"] for row in record["rows"]])
+
+    def test_reconnection_before_critical_window(self):
+        lab = self.lab("B")
+        bench.scenario_b(lab)
+        record = lab.record
+        self.reconnect(record, "subject", "B4_grant_subject")
+        bench.finalize_evidence(record)
+        self.assertEqual(record["connection_windows"]["B6_B10"]["status"], "confirmed")
+        self.assertEqual(
+            record["connection_windows"]["B_global"]["status"], "reconnection_observed",
+        )
+        self.assertEqual(record["classification"], "expected_behavior")
+
+        lab_a = self.lab("A")
+        bench.scenario_a(lab_a)
+        self.reconnect(lab_a.record, "subject", "A5")
+        bench.finalize_evidence(lab_a.record)
+        self.assertEqual(
+            lab_a.record["connection_windows"]["A5_A8"]["status"], "confirmed",
+        )
+        self.assertEqual(
+            lab_a.record["connection_windows"]["A4_A11"]["status"],
+            "reconnection_observed",
+        )
+        self.assertEqual(lab_a.record["classification"], "expected_behavior")
+
+    def test_reconnection_within_critical_window(self):
+        for scenario, step, window in (
+            ("A", "A8", "A5_A8"),
+            ("B", "B10", "B6_B10"),
+            ("C", "C7", "C3_C7"),
+        ):
+            with self.subTest(scenario=scenario):
+                lab = self.lab(scenario)
+                if scenario == "C":
+                    lab.overrides["C12"] = {
+                        "http_status": None, "outcome": "certificate_revoked", "body": None,
+                    }
+                    with mock.patch.object(bench, "resumption_probe", return_value={}):
+                        bench.scenario_c(lab)
+                else:
+                    {"A": bench.scenario_a, "B": bench.scenario_b}[scenario](lab)
+                self.reconnect(lab.record, "subject", step)
+                bench.finalize_evidence(lab.record)
+                self.assertEqual(
+                    lab.record["connection_windows"][window]["status"],
+                    "reconnection_observed",
+                )
+                self.assertEqual(lab.record["classification"], "inconclusive")
+
+    def test_intermediate_probe_reconnection_breaks_heartbeat_window(self):
+        lab = self.lab("B")
+        bench.scenario_b(lab)
+        requests = lab.record["requests"]
+        index = next(i for i, r in enumerate(requests) if r["step"] == "B10")
+        probe = copy.deepcopy(requests[index - 1])
+        subject = next(r for r in requests if r["step"] == "B6")
+        probe = copy.deepcopy(subject)
+        probe.update({
+            "step": "B7_keepalive_subject", "request_id": "probe",
+            "keepalive_probe": True,
+        })
+        requests.insert(index, probe)
+        self.reconnect(lab.record, "subject", "B7_keepalive_subject")
+        bench.finalize_evidence(lab.record)
+        window = lab.record["connection_windows"]["B6_B10"]
+        self.assertEqual(window["status"], "reconnection_observed")
+        self.assertEqual(window["intermediate_probes"], 1)
+        self.assertEqual(lab.record["heartbeat_timing"]["intermediate_probes_subject"], 1)
+        self.assertEqual(lab.record["classification"], "inconclusive")
+
+    def test_reconnection_after_critical_window(self):
+        lab = self.lab("A")
+        bench.scenario_a(lab)
+        self.reconnect(lab.record, "subject", "A11")
+        bench.finalize_evidence(lab.record)
+        windows = lab.record["connection_windows"]
+        self.assertEqual(windows["A5_A8"]["status"], "confirmed")
+        self.assertEqual(windows["A8_A11"]["status"], "reconnection_observed")
+        self.assertEqual(
+            lab.record["scientific_observations"]["A8"]["classification"],
+            "expected_behavior",
+        )
+
+        lab_b = self.lab("B")
+        bench.scenario_b(lab_b)
+        later = copy.deepcopy(next(
+            r for r in lab_b.record["requests"] if r["step"] == "B10"
+        ))
+        later.update({"step": "B_later", "request_id": "later"})
+        lab_b.record["requests"].append(later)
+        self.reconnect(lab_b.record, "subject", "B_later")
+        bench.finalize_evidence(lab_b.record)
+        self.assertEqual(
+            lab_b.record["connection_windows"]["B6_B10"]["status"], "confirmed",
+        )
+        self.assertEqual(
+            lab_b.record["connection_windows"]["B_global"]["status"],
+            "reconnection_observed",
+        )
+        self.assertEqual(lab_b.record["classification"], "expected_behavior")
+
+    def test_intermediate_baseline_on_established_connection(self):
+        lab = self.lab("A")
+        bench.scenario_a(lab)
+        a5 = lab.observations["A5"]
+        self.assertEqual(a5["connection_classification"], "reused_connection")
+        self.assertEqual(a5["tcp_connections_started"], 0)
+        self.assertTrue(bench.valid_baseline(a5))
+        self.assertIs(bench.continuity([a5, lab.observations["A8"]]), True)
+
+    def test_missing_transport_evidence_is_insufficient(self):
+        for field in ("local_address", "remote_address", "socket_inode",
+                      "server_instance", "server_generation"):
+            with self.subTest(field=field):
+                lab = self.lab("A")
+                bench.scenario_a(lab)
+                lab.observations["A5"][field] = None
+                bench.finalize_evidence(lab.record)
+                self.assertEqual(
+                    lab.record["connection_windows"]["A5_A8"]["status"],
+                    "insufficient_evidence",
+                )
+                self.assertEqual(lab.record["classification"], "inconclusive")
+
+        lab = self.lab("A")
+        bench.scenario_a(lab)
+        lab.observations["A8"]["connection_classification"] = "insufficient_evidence"
+        self.assertIsNone(bench.continuity([
+            lab.observations["A5"], lab.observations["A8"],
+        ]))
+
+    def test_resume_preserves_all_attempts_and_observations(self):
+        out = self.root / "out"
+        first = self.lab("A")
+        first.record["run_id"] = "first"
+        first.record["failure"] = {
+            "classification": "preparation_failure", "message": "not ready",
+        }
+        first.record["status"] = "finished"
+        first.record["cleanup_completed"] = True
+        bench.finalize_evidence(first.record)
+        first_path = out / "attempts" / "0001.json"
+        bench.save_json(first_path, first.record)
+        first_bytes = first_path.read_bytes()
+
+        second = self.lab("A")
+        second.overrides["A8"] = {
+            "http_status": 200,
+            "body": {"status": "ok", "peerCertificateHash": "CLIENT"},
+        }
+        self.fail_at(second, "A9_control", KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            bench.scenario_a(second)
+        second.record.update({
+            "status": "running", "classification": "interrupted",
+            "temporary_directories": [],
+        })
+        second_path = out / "attempts" / "0002.json"
+        bench.save_json(second_path, second.record)
+
+        plan = {
+            "schedule": [{"key": "A001", "scenario": "A", "repetition": 1}],
+            "plan_sha256": "plan", "pal_wait_sec": 10,
+        }
+        args = SimpleNamespace(resume=True, image="image", image_id=None)
+        with (
+            mock.patch.object(bench, "remove_owned", return_value=[]),
+            mock.patch.object(bench, "inspect_image", return_value="image"),
+            mock.patch.object(bench, "git_snapshot", return_value={"commit": "commit"}),
+            mock.patch.object(bench, "capture_manifest",
+                              side_effect=lambda **kw: {"invocations": []}),
+            mock.patch.object(bench, "image_digest", return_value="digest"),
+            mock.patch.object(bench, "wait_thermal_gate", return_value={"passed": True}),
+            mock.patch.object(bench, "verify_complete"),
+            mock.patch.object(bench, "run_repetition") as rerun,
+        ):
+            self.assertEqual(bench.execute(args, out, plan), 0)
+            rerun.assert_not_called()
+
+        self.assertEqual(first_path.read_bytes(), first_bytes)
+        recovered = bench.read_json(second_path)
+        self.assertEqual(recovered["classification"], "unexpected_behavior")
+        self.assertEqual(recovered["coverage"]["status"], "partial")
+        manifest = bench.read_json(out / "manifest.json")
+        self.assertEqual(
+            [a["run_id"] for a in manifest["attempt_history"]], ["first", "run"],
+        )
+        self.assertEqual(
+            [a["retained"] for a in manifest["attempt_history"]], [False, True],
+        )
+        with (out / "summary.csv").open(newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        row = next(r for r in rows if r["step"] == "A8")
+        self.assertEqual(row["continuity_A5_A8"], "confirmed")
+        self.assertEqual(row["observation_classification"], "unexpected_behavior")
+        self.assertEqual(json.loads(row["attempt_history"]), ["first", "run"])
+
+    def test_early_heartbeat_with_valid_authorization(self):
+        lab = self.lab("B")
+        bench.scenario_b(lab)
+        bench.finalize_evidence(lab.record)
+        timing = lab.record["heartbeat_timing"]
+        self.assertEqual(lab.record["classification"], "expected_behavior")
+        self.assertEqual(timing["server_heartbeat_interval_sec"], 60)
+        self.assertEqual(timing["second_heartbeat_type"], "early_experimental_heartbeat")
+        self.assertLess(timing["observed_interval_sec"], 60)
+        self.assertEqual(timing["intervention"], lab.record["change"]["started"])
+        self.assertTrue(all(
+            v > 0 for v in timing["remaining_before_intervention_sec"].values()
+        ))
+        self.assertTrue(all(
+            v > 0 for v in timing["remaining_at_decision_sec"].values()
+        ))
+        self.assertEqual(timing["intermediate_probes_total"], 0)
+        self.assertIn("not a WInnForum timing conformance test", timing["scope"])
+        self.assertEqual(
+            bench.parse_args(["--out-dir", str(self.root)]).pal_wait_sec, 10.0,
+        )
+
+    def test_natural_expiration_before_intervention(self):
+        lab = self.lab("B")
+        original = lab.snapshot
+
+        def snapshot(name):
+            if name == "before_change":
+                expired = lab.future(-1)
+                lab.state_db["grants"][0]["transmit_expire_time"] = expired
+            return original(name)
+
+        lab.snapshot = snapshot
+        bench.scenario_b(lab)
+        bench.finalize_evidence(lab.record)
+        record = lab.record
+        self.assertTrue(record["heartbeat_timing"]["expired_before_intervention"])
+        self.assertEqual(record["classification"], "inconclusive")
+        self.assertEqual(
+            record["scientific_observations"]["B10"]["classification"], "inconclusive",
+        )
+
+        record["failure"] = {"classification": "interrupted", "message": "interrupted"}
+        bench.finalize_evidence(record)
+        self.assertEqual(record["classification"], "inconclusive")
+        self.assertFalse(record["resume"]["eligible"])
+
 
 
 if __name__ == "__main__":
