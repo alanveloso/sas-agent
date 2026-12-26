@@ -179,7 +179,13 @@ PY
 
 run_cmd() {
   local name="$1"; shift
-  log "RUN $name: $*"
+  # Provisioning validation reads sibling JSON files for seed separation. Keep the validator's
+  # redirected stdout parseable without changing the historical entry points.
+  if [[ "${SAS_EVALUATION_PIPELINE:-0}" == 1 && "$name" == integrated_band_profile_validate ]]; then
+    log "RUN $name: $*" >&2
+  else
+    log "RUN $name: $*"
+  fi
   record_attempt "$name" "start" "$*"
   if [[ "$DRY_RUN" == "1" ]]; then
     echo "(dry-run) $*"
@@ -869,9 +875,40 @@ stage_integrated_band_profile() {
   local validation=0
   if [[ -f "$out/latest_attempt.json" ]] \
       && [[ "$(cat "$out/latest_attempt.json")" != "$previous_latest" ]]; then
-    run_cmd integrated_band_profile_validate "$PY" \
-      analysis/validate_integrated_band_profile.py "$out" \
-      >"$out/validation_latest.json" || validation=$?
+    if [[ "${SAS_EVALUATION_PIPELINE:-0}" == 1 ]]; then
+      local validation_tmp
+      validation_tmp="$(mktemp "$out/.validation_latest.XXXXXX.tmp")"
+      run_cmd integrated_band_profile_validate "$PY" \
+        analysis/validate_integrated_band_profile.py "$out" \
+        >"$validation_tmp" || validation=$?
+      if "$PY" - "$validation_tmp" "$out/validation_latest.json" "$OUT_ROOT/meta/recovery" <<'PY'
+import json, os, shutil, sys, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+temp, target, recovery = map(Path, sys.argv[1:])
+report = json.loads(temp.read_text(encoding="utf-8"))
+if not isinstance(report, dict):
+    raise SystemExit("invalid integrated validation report")
+if target.is_symlink():
+    raise SystemExit("unsafe integrated validation report")
+if target.exists():
+    version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
+    directory = recovery / version
+    directory.mkdir(parents=True, exist_ok=False)
+    shutil.copyfile(target, directory / "previous-validation_latest.json")
+os.replace(temp, target)
+PY
+      then
+        :
+      else
+        [[ "$validation" -ne 0 ]] || validation=1
+      fi
+    else
+      run_cmd integrated_band_profile_validate "$PY" \
+        analysis/validate_integrated_band_profile.py "$out" \
+        >"$out/validation_latest.json" || validation=$?
+    fi
   else
     validation=1
   fi
