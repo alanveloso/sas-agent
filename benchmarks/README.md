@@ -29,6 +29,45 @@ Instrumentação de latência: `SAS_TIMING=1` (desligada por padrão na app).
 
 > Prefer `./scripts/evaluate.sh` for the laboratory evaluation workflow. `run_campaign.py` remains a low-level benchkit runner writing under `artifacts/raw/`.
 
+## Auditoria do computador experimental (P1-03)
+
+Estágios opcionais, fora de `all`. Funcionam também com o ambiente parcialmente
+configurado e não alteram o sistema operacional, os serviços ou os contêineres.
+
+```bash
+export OUT_ROOT="$PWD/evidence/runs/readiness-polling"
+export IMAGE_TAG=sas-agent:article
+./scripts/evaluate.sh host_audit
+./scripts/evaluate.sh host_ready
+WAIT_FOR_STABILITY=1 ./scripts/evaluate.sh host_ready
+```
+
+`host_audit` registra o diagnóstico e compara o ambiente separadamente com as
+campanhas históricas `full_integral` e `complementary`. `host_ready` retorna erro
+se algum critério obrigatório de admissão falhar. Ambos podem ser executados
+antes ou depois de `freeze`; um protocolo existente em
+`$OUT_ROOT/meta/protocol_frozen.json` é verificado automaticamente.
+Use `host_ready --require-frozen` para exigir esse protocolo.
+Para a admissão definitiva, use
+`host_ready --target integrated_band_profile --require-target-plan`,
+substituindo o estágio pelo experimento desejado. Essa opção exige o protocolo
+geral, o plano individual e os arquivos necessários à execução desse estágio.
+Antes disso, a ausência de certificados é registrada como pendência.
+
+A admissão requer um daemon Docker no computador monitorado, rootful ou rootless.
+A presença dos certificados não substitui a verificação da conexão mTLS.
+
+A porta padrão verificada é a 19717 da P1-02. Use `--target` para selecionar
+outro experimento complementar ou `--port` para indicar portas específicas.
+A espera verifica a cada 5 segundos, por até 900 segundos, temperatura,
+carga, CPU e atividade de swap; `--timeout` e `--interval` ajustam essa espera.
+O tempo de coleta conta no prazo. Uma leitura concluída após o prazo é registrada
+e não aprova a espera. Após a espera, o inventário é coletado novamente.
+
+Cada auditoria cria um subdiretório novo em `$OUT_ROOT/00_host_audit/`,
+preservando os anteriores. As recomendações são manuais. O fluxo histórico
+`preflight` → `freeze` permanece independente.
+
 ## Sensibilidade do polling de readiness (P1-02)
 
 Estágio opcional, fora de `all`. Em uma árvore limpa, use uma imagem local, a

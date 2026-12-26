@@ -57,6 +57,8 @@ Campaign stages (resume via STAGE_*_DONE under OUT_ROOT):
 
 Collection / analysis:
   host-preflight     Host readiness checks (thermal, load, updates, git)
+  host_audit         Read-only inventory and historical comparison (opt-in)
+  host_ready         Complementary campaign admission (opt-in; WAIT_FOR_STABILITY=1)
   validate           Validate published evidence/experiments
   tables             Regenerate analysis tables
   figures            Regenerate analysis figures
@@ -145,6 +147,15 @@ case "$CMD" in
   host-preflight)
     [[ -x "$HOST_PREFLIGHT" ]] || die "missing $HOST_PREFLIGHT"
     exec "$HOST_PREFLIGHT" --image "$IMAGE_TAG" "$@"
+    ;;
+  host_audit|host_ready)
+    audit_py="$PY"
+    if ! command -v "$audit_py" >/dev/null 2>&1; then
+      audit_py="$(command -v python3 || true)"
+      [[ -n "$audit_py" ]] || die "no Python interpreter available for host audit"
+    fi
+    exec "$audit_py" -B "$REPO/scripts/lib/experiment_host_audit.py" \
+      "$CMD" --python "$PY" --image "$IMAGE_TAG" "$@"
     ;;
   validate) cmd_validate ;;
   tables) cmd_tables ;;

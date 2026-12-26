@@ -28,6 +28,21 @@ STAMP="${STAMP:-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT_ROOT="${OUT_ROOT:-$REPO/evidence/runs/${STAMP}}"
 # Always absolute so staging symlinks under artifacts/raw/ resolve correctly.
 OUT_ROOT="$(cd "$REPO" && realpath -m "$OUT_ROOT")"
+# Host audits must also work before certificates or the environment are prepared.
+case "${1:-}" in
+  host_audit|host_ready)
+    audit_mode="$1"
+    shift
+    audit_py="$PY"
+    if ! command -v "$audit_py" >/dev/null 2>&1; then
+      audit_py="$(command -v python3 || true)"
+      [[ -n "$audit_py" ]] || die "no Python interpreter available for host audit"
+    fi
+    exec "$audit_py" -B "$REPO/scripts/lib/experiment_host_audit.py" \
+      "$audit_mode" --python "$PY" --image "$IMAGE_TAG" "$@"
+    ;;
+esac
+
 CERTS_DIR="${CERTS_DIR:-}"
 if [[ -z "$CERTS_DIR" ]]; then
   if [[ -f "$REPO/certs/harness/ca.cert" ]]; then CERTS_DIR="$REPO/certs/harness"
@@ -80,6 +95,7 @@ Stages (run independently; resume via STAGE_*_DONE):
   k5_validation k3_validation offline_selection
   integrated_band_profile provisioning_validation persistent_mtls_revocation (opt-in; excluded from all)
   readiness_polling_sensitivity (opt-in; excluded from all)
+  host_audit host_ready (opt-in; excluded from all)
   analyze validate checksums
   status dry-run all
 
