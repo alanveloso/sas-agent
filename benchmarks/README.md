@@ -48,11 +48,21 @@ se algum critério obrigatório de admissão falhar. Ambos podem ser executados
 antes ou depois de `freeze`; um protocolo existente em
 `$OUT_ROOT/meta/protocol_frozen.json` é verificado automaticamente.
 Use `host_ready --require-frozen` para exigir esse protocolo.
+Para a admissão definitiva, use
+`host_ready --target integrated_band_profile --require-target-plan`,
+substituindo o estágio pelo experimento desejado. Essa opção exige o protocolo
+geral, o plano individual e os arquivos necessários à execução desse estágio.
+Antes disso, a ausência de certificados é registrada como pendência.
+
+A admissão requer um daemon Docker no computador monitorado, rootful ou rootless.
+A presença dos certificados não substitui a verificação da conexão mTLS.
 
 A porta padrão verificada é a 19717 da P1-02. Use `--target` para selecionar
 outro experimento complementar ou `--port` para indicar portas específicas.
 A espera verifica a cada 5 segundos, por até 900 segundos, temperatura,
 carga, CPU e atividade de swap; `--timeout` e `--interval` ajustam essa espera.
+O tempo de coleta conta no prazo. Uma leitura concluída após o prazo é registrada
+e não aprova a espera. Após a espera, o inventário é coletado novamente.
 
 Cada auditoria cria um subdiretório novo em `$OUT_ROOT/00_host_audit/`,
 preservando os anteriores. As recomendações são manuais. O fluxo histórico

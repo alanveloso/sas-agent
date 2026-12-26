@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from importlib import metadata as importlib_metadata
 from math import ceil
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import httpx
 
@@ -273,6 +273,9 @@ def wait_thermal_gate(
     timeout_sec: float = 600.0,
     out_path: Path | None = None,
     label: str = "thermal_gate",
+    monotonic: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+    clamp_sleep_to_deadline: bool = False,
 ) -> dict[str, Any]:
     """Block until host is cool/idle enough, or timeout; always write a snapshot.
 
@@ -281,14 +284,16 @@ def wait_thermal_gate(
     """
     import time as _time
 
-    t0 = _time.perf_counter()
+    clock = _time.perf_counter if monotonic is None else monotonic
+    pause = _time.sleep if sleep is None else sleep
+    t0 = clock()
     samples: list[dict[str, Any]] = []
     passed = False
     while True:
         snap = host_load_snapshot()
         snap["cpu_freq"] = cpu_freq_snapshot()
         snap["throttling_hints"] = thermal_throttling_hints()
-        snap["elapsed_wait_sec"] = round(_time.perf_counter() - t0, 2)
+        snap["elapsed_wait_sec"] = round(clock() - t0, 2)
         samples.append(snap)
         temp = snap.get("temperature_tctl_c")
         if temp is None:
@@ -301,9 +306,13 @@ def wait_thermal_gate(
         if temp_ok and load_ok and cpu_ok:
             passed = True
             break
-        if _time.perf_counter() - t0 >= timeout_sec:
+        elapsed = clock() - t0
+        if elapsed >= timeout_sec:
             break
-        _time.sleep(poll_sec)
+        delay = poll_sec
+        if clamp_sleep_to_deadline:
+            delay = max(0.0, min(poll_sec, timeout_sec - elapsed))
+        pause(delay)
 
     record: dict[str, Any] = {
         "label": label,
@@ -314,7 +323,7 @@ def wait_thermal_gate(
         "max_tctl_c_threshold": max_tctl_c,
         "max_load1_threshold": max_load1,
         "max_cpu_pct_threshold": max_cpu_pct,
-        "wait_sec": round(_time.perf_counter() - t0, 2),
+        "wait_sec": round(clock() - t0, 2),
         "final": samples[-1] if samples else {},
         "n_samples": len(samples),
         "git": git_snapshot(),

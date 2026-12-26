@@ -5,14 +5,18 @@ from __future__ import annotations
 
 import argparse
 import ast
+import copy
 import csv
 import hashlib
+import ipaddress
 import json
 import math
 import os
 import platform
+import random
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -21,6 +25,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "1.0.0"
@@ -1021,6 +1026,168 @@ def published_ports(text: str | None) -> list[int]:
     return sorted(ports)
 
 
+def docker_locality(host: Host, context: str | None, info: Any) -> dict[str, Any]:
+    """Classify the effective Docker endpoint without retaining connection details."""
+    env_host = os.environ.get("DOCKER_HOST") or ""
+    env_context = os.environ.get("DOCKER_CONTEXT") or ""
+    selection = "DOCKER_CONTEXT" if env_context else "DOCKER_HOST" if env_host else "context"
+    selected = env_context or context
+    differences: list[str] = []
+    ambiguous: list[str] = []
+    reasons: list[str] = []
+
+    def inspect(name: str | None) -> str | None:
+        if not name:
+            return None
+        return host.run(["docker", "context", "inspect", "--format",
+                         "{{.Endpoints.docker.Host}}", name])
+
+    if env_context:
+        endpoint = inspect(env_context)
+        if context != env_context:
+            ambiguous.append("docker_context_differs_from_active_context")
+        if env_host:
+            if endpoint != env_host:
+                ambiguous.append("docker_host_and_docker_context_conflict")
+            else:
+                differences.append("both_docker_environment_variables_set")
+    elif env_host:
+        endpoint = env_host
+        context_endpoint = inspect(context)
+        if context_endpoint != env_host:
+            differences.append("docker_host_overrides_context")
+    else:
+        endpoint = inspect(selected)
+
+    transport = "unknown"
+    socket_path = None
+    if isinstance(endpoint, str) and endpoint:
+        try:
+            parsed = urlsplit(endpoint)
+            scheme = parsed.scheme.lower()
+            if scheme == "unix":
+                transport = "unix"
+                if (parsed.netloc or not parsed.path.startswith("/")
+                        or parsed.query or parsed.fragment):
+                    ambiguous.append("unrecognized_unix_endpoint")
+                else:
+                    socket_path = parsed.path
+            elif scheme in ("ssh", "tcp", "http", "https"):
+                transport = scheme
+            else:
+                reasons.append("unsupported_endpoint_transport")
+        except ValueError:
+            reasons.append("invalid_endpoint")
+    else:
+        reasons.append("endpoint_or_context_unavailable")
+
+    result: dict[str, Any] = {
+        "status": "unknown", "evidence_level": "none", "transport": transport,
+        "selection": selection,
+        "docker_host_set": bool(env_host), "docker_context_set": bool(env_context),
+        "configuration_differences": differences,
+        "comparisons": {}, "reasons": reasons,
+        "note": "A identificação correlaciona transporte e metadados; não constitui atestação criptográfica do daemon.",
+    }
+    available = isinstance(info, dict)
+    if transport in ("ssh", "tcp", "http", "https"):
+        loopback = False
+        if transport != "ssh":
+            try:
+                hostname = urlsplit(endpoint).hostname or ""
+                loopback = hostname == "localhost"
+                try:
+                    loopback = loopback or ipaddress.ip_address(hostname).is_loopback
+                except ValueError:
+                    pass
+            except ValueError:
+                pass
+        result["evidence_level"] = "transport_only"
+        if loopback:
+            reasons.append("loopback_tcp_does_not_establish_same_host")
+        else:
+            result["status"] = "remote"
+            reasons.append("remote_endpoint_transport")
+        if not available:
+            reasons.append("docker_daemon_unavailable")
+        reasons.extend(ambiguous)
+        return result
+
+    if not available:
+        reasons.append("docker_daemon_unavailable")
+    if transport != "unix" or socket_path is None:
+        reasons.extend(ambiguous)
+        return result
+
+    result["evidence_level"] = "transport_only"
+    local_socket = host.p(socket_path)
+    try:
+        is_socket = stat.S_ISSOCK(local_socket.stat().st_mode)
+    except OSError:
+        is_socket = False
+    comparisons = result["comparisons"]
+    comparisons["unix_socket_present"] = is_socket
+    if not is_socket:
+        reasons.append("local_unix_socket_unavailable")
+
+    unix_table = host.read("/proc/net/unix")
+    if unix_table is not None:
+        paths = {socket_path}
+        try:
+            resolved = local_socket.resolve()
+            if host.system == Path("/"):
+                paths.add(str(resolved))
+        except (OSError, RuntimeError):
+            pass
+        listed = False
+        for line in unix_table.splitlines()[1:]:
+            parts = line.split(None, 7)
+            if len(parts) == 8 and parts[7] in paths:
+                listed = True
+                break
+        result["unix_socket_listed_in_proc"] = listed
+
+    different = False
+    incomplete = False
+    if available:
+        def architecture(value: Any) -> Any:
+            if not isinstance(value, str):
+                return value
+            return {"amd64": "x86_64", "arm64": "aarch64"}.get(value.lower(), value.lower())
+
+        pairs = {
+            "kernel": (info.get("kernel_version"), platform.release()),
+            "architecture": (architecture(info.get("architecture")),
+                             architecture(platform.machine())),
+            "hostname": (info.get("name"), platform.node()),
+            "os_type": (info.get("os_type"), platform.system().lower()),
+        }
+        for name, (daemon, local) in pairs.items():
+            if not daemon or not local:
+                comparisons[name] = None
+                incomplete = True
+                reasons.append(f"{name}_evidence_unavailable")
+            else:
+                comparisons[name] = daemon == local
+                if daemon != local:
+                    different = True
+                    reasons.append(f"{name}_differs_between_host_and_daemon")
+        operating = str(info.get("operating_system") or "").lower()
+        daemon_name = str(info.get("name") or "").lower()
+        if "docker desktop" in operating or daemon_name == "docker-desktop":
+            different = True
+            reasons.append("docker_desktop_uses_separate_environment")
+
+    reasons.extend(ambiguous)
+    if different:
+        result["status"] = "different"
+        result["evidence_level"] = "transport_and_daemon_metadata"
+    elif is_socket and available and not incomplete and not ambiguous:
+        result["status"] = "local"
+        result["evidence_level"] = "transport_and_daemon_metadata"
+    return result
+
+
 def docker_inventory(host: Host, image: str, ports: list[int]) -> dict[str, Any]:
     context = host.run(["docker", "context", "show"])
     version = host.json_cmd(["docker", "version", "--format",
@@ -1034,6 +1201,9 @@ def docker_inventory(host: Host, image: str, ports: list[int]) -> dict[str, Any]
         "default_runtime": ".DefaultRuntime",
         "memory_limit": ".MemoryLimit", "swap_limit": ".SwapLimit",
         "cpu_cfs_quota": ".CpuCfsQuota", "pids_limit": ".PidsLimit",
+        "kernel_version": ".KernelVersion", "os_type": ".OSType",
+        "operating_system": ".OperatingSystem", "architecture": ".Architecture",
+        "name": ".Name",
     })])
     result: dict[str, Any] = {
         "available": isinstance(info, dict), "context": context,
@@ -1043,6 +1213,13 @@ def docker_inventory(host: Host, image: str, ports: list[int]) -> dict[str, Any]
         "containers": None, "storage": filesystem(host, None),
         "mode": None, "cgroup_version": None, "storage_driver": None, "logging_driver": None,
     }
+    locality = docker_locality(host, context, info)
+    result["locality"] = locality
+    result["daemon_local"] = (
+        True if locality["status"] == "local" else
+        False if locality["status"] in ("remote", "different") else None)
+    if isinstance(context, str) and ("://" in context or "@" in context):
+        result["context"] = "<redacted>"
     if not isinstance(info, dict):
         return result
 
@@ -1059,16 +1236,8 @@ def docker_inventory(host: Host, image: str, ports: list[int]) -> dict[str, Any]
             "memory_limit", "swap_limit", "cpu_cfs_quota", "pids_limit")},
     })
 
-    endpoint = None
-    if os.environ.get("DOCKER_HOST") and not os.environ.get("DOCKER_CONTEXT"):
-        endpoint = os.environ["DOCKER_HOST"]
-    elif context:
-        endpoint = host.run(["docker", "context", "inspect", "--format",
-                             "{{.Endpoints.docker.Host}}", context])
-    local = bool(endpoint and endpoint.startswith("unix://"))
-    result["daemon_local"] = local if endpoint else None
     root_dir = info.get("root_dir")
-    if local and isinstance(root_dir, str) and host.p(root_dir).exists():
+    if result["daemon_local"] and isinstance(root_dir, str) and host.p(root_dir).exists():
         result["storage"] = filesystem(host, host.p(root_dir))
 
     img = host.json_cmd(["docker", "image", "inspect", "--format", template({
@@ -1336,15 +1505,9 @@ def collect(host: Host, *, out_root: Path, image: str, interpreter: str,
         "checked": ports, "available": listening is not None,
         "conflicts": conflicts, "method": "passive /proc/net/tcp, tcp6 and docker ps",
     }
-    cert_status = {
-        "configured": certs is not None,
-        "required_files_present": {
-            name: bool(certs and (certs / name).is_file())
-            for name in ("ca.cert", "domain_proxy.cert", "domain_proxy.key",
-                         "server.cert", "server.key")
-        },
-        "note": "Somente existência; conteúdo de certificados e chaves não foi lido.",
-    }
+    cert_status = certificate_inventory(certs)
+    fixture = host.repo / "tests/test_tls_persistent_revocation.py"
+    cert_status["temporary_pki_fixture_available"] = fixture.is_file() and os.access(fixture, os.R_OK)
     return {
         "started_utc": started, "finished_utc": utc(),
         "hardware": hardware, "os": operating, "cpu": cpu, "python": py,
@@ -1527,16 +1690,196 @@ def compare(host: Host, baseline: dict[str, Any], current: dict[str, Any]) -> di
             "difference_count": len(differences), "unavailable_count": len(incomplete)}
 
 
+PLAN_PATHS = {
+    "integrated_band_profile": "meta/integrated_band_profile_frozen.json",
+    "provisioning_validation": "15_provisioning_validation/plan.json",
+    "persistent_mtls_revocation": "16_persistent_mtls_revocation/plan.json",
+    "readiness_polling_sensitivity": "17_readiness_polling_sensitivity/plan.json",
+}
+INTEGRATED_SCRIPTS = (
+    "integrated_band_profile_bench.py", "integrated_band_profile_plan.py",
+    "integrated_band_profile_evidence.py", "common.py", "lifecycle_decomp_bench.py",
+)
+PLAN_SCRIPTS = {
+    "integrated_band_profile": INTEGRATED_SCRIPTS,
+    "provisioning_validation": (
+        "benchmarks/load/provisioning_validation.py",
+        "benchmarks/load/container_concurrency_bench.py", "benchmarks/load/common.py",
+        "analysis/provisioning_selection.py", "analysis/provisioning_validation.py",
+    ),
+    "persistent_mtls_revocation": (
+        "benchmarks/load/persistent_mtls_revocation_bench.py",
+        "benchmarks/load/common.py", "benchmarks/load/cert_matrix_bench.py",
+        "benchmarks/load/tls_mtls_overhead_bench.py",
+        "benchmarks/load/provisioning_validation.py",
+        "tests/test_tls_persistent_revocation.py",
+        "scripts/evaluate.sh", "scripts/lib/run_campaign.sh",
+        "main.py", "database.py", "models/models.py", "domain/band_profile.py",
+        "services/mtls_auth.py", "services/pal_service.py",
+        "services/authorization_service.py", "services/heartbeat_service.py",
+        "services/grant_service.py", "services/grant_validation.py",
+        "services/registration_service.py", "services/spectrum_inquiry_service.py",
+        "routes/sas_sas_routes.py", "routes/admin_routes.py", "routes/cbsd_routes.py",
+    ),
+    "readiness_polling_sensitivity": (
+        "benchmarks/load/readiness_polling_sensitivity.py", "benchmarks/load/common.py",
+        "benchmarks/load/unified_coldstart.py", "benchmarks/load/lifecycle_decomp_bench.py",
+        "benchmarks/load/provisioning_validation.py", "analysis/statistics.py",
+        "analysis/readiness_polling_sensitivity.py", "analysis/provisioning_uncertainty.py",
+        "scripts/evaluate.sh", "scripts/lib/run_campaign.sh",
+    ),
+}
+PLAN_FIELDS = {
+    "integrated_band_profile": (
+        "experiment_id", "configuration", "profiles", "vectors", "schedule",
+        "phases", "attribution", "metric_definitions", "resume_policy",
+    ),
+    "provisioning_validation": (
+        "campaign_id", "phase", "expected_image_id", "scenario", "total_devices",
+        "population_mode", "k_values", "repeats", "planned_deployments", "base_seed",
+        "seed_derivation", "population_sha256_by_block", "load", "thermal_gate",
+        "limits", "persistence", "calibration", "script_sha256", "schedule",
+    ),
+    "persistent_mtls_revocation": (
+        "experiment", "commit", "expected_image_id", "repetitions", "scenarios",
+        "pal_wait_sec", "timing", "schedule", "script_sha256", "retry_policy",
+        "analysis_version", "continuity_windows", "heartbeat_mode",
+    ),
+    "readiness_polling_sensitivity": (
+        "experiment", "seed", "schedule", "warmup", "profile_sha256", "scripts",
+        "transport", "persistence", "environment", "thermal_gate", "registration",
+        "commit", "image_id", "image_tag", "protocol_sha256", "cert_sha256",
+    ),
+}
+BASE_CERTS = ("ca.cert", "domain_proxy.cert", "domain_proxy.key", "server.cert", "server.key")
+PUBLIC_CERTS = ("ca.cert", "domain_proxy.cert", "server.cert", "server-ecc.cert")
+ALL_CERTS = (*BASE_CERTS, "server-ecc.cert", "server-ecc.key")
+CERTIFICATE_REQUIREMENTS = {
+    "integrated_band_profile": {
+        "collector_start": [], "freeze": [], "execution": list(BASE_CERTS),
+        "optional": ["server-ecc.cert", "server-ecc.key"], "generated_at_runtime": [],
+    },
+    "provisioning_validation": {
+        "collector_start": [], "freeze": [], "execution": list(BASE_CERTS),
+        "optional": ["server-ecc.cert", "server-ecc.key"], "generated_at_runtime": [],
+    },
+    "persistent_mtls_revocation": {
+        "collector_start": [], "freeze": [], "execution": [],
+        "optional": [],
+        "generated_at_runtime": [
+            "ca.cert", "server.cert", "server.key", "client.cert", "client.key",
+            "control.cert", "control.key", "domain_proxy.cert", "domain_proxy.key",
+            "crl/ca.crl.pem",
+        ],
+    },
+    "readiness_polling_sensitivity": {
+        "collector_start": [], "freeze": list(PUBLIC_CERTS),
+        "execution": [*BASE_CERTS, "server-ecc.cert"],
+        "optional": ["server-ecc.key"], "generated_at_runtime": [],
+    },
+}
+
+
+def present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def private_key_path(path: Path) -> bool:
+    for candidate in (path, path.resolve()):
+        name = candidate.name.lower()
+        if name.endswith((".key", ".p12", ".pfx")) or name in ("id_rsa", "id_ed25519", "id_ecdsa"):
+            return True
+    return False
+
+
+def public_digest(host: Host, path: Path) -> str | None:
+    try:
+        if private_key_path(path):
+            return None
+        return host.digest(path)
+    except (OSError, RuntimeError):
+        return None
+
+
+def extract_source(path: Path, names: set[str] | None = None) -> types.ModuleType:
+    """Reuse selected producer definitions without importing collector dependencies."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    body = tree.body
+    if names is not None:
+        body = [ast.ImportFrom(module="__future__",
+                               names=[ast.alias(name="annotations")], level=0)]
+        body += [node for node in tree.body
+                 if isinstance(node, ast.FunctionDef) and node.name in names]
+        found = {node.name for node in body if isinstance(node, ast.FunctionDef)}
+        if found != names:
+            raise ValueError("missing producer functions")
+    module = types.ModuleType("_experiment_host_audit_" + path.stem)
+    module.__file__ = str(path)
+    module.__dict__.update({"hashlib": hashlib, "json": json, "random": random})
+    previous = sys.modules.get(module.__name__)
+    sys.modules[module.__name__] = module
+    try:
+        compiled = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
+        exec(compile(compiled, str(path), "exec"), module.__dict__)
+    finally:
+        if previous is None:
+            sys.modules.pop(module.__name__, None)
+        else:
+            sys.modules[module.__name__] = previous
+    return module
+
+
+def certificate_inventory(certs: Path | None) -> dict[str, Any]:
+    files: dict[str, Any] = {}
+    for name in ALL_CERTS:
+        exists = False
+        readable = False
+        status = "missing"
+        if certs is not None:
+            path = certs / name
+            try:
+                info = path.stat()
+                exists = True
+                if not stat.S_ISREG(info.st_mode):
+                    status = "not_regular_file"
+                elif os.access(path, os.R_OK) and os.access(certs, os.X_OK):
+                    readable = True
+                    status = "accessible"
+                else:
+                    status = "unreadable"
+            except FileNotFoundError:
+                pass
+            except OSError:
+                status = "inaccessible"
+        files[name] = {"exists": exists, "readable": readable, "status": status}
+    return {
+        "configured": certs is not None,
+        "required_files_present": {
+            name: bool(certs and files[name]["exists"] and files[name]["status"] != "not_regular_file")
+            for name in BASE_CERTS
+        },
+        "files": files,
+        "requirements": copy.deepcopy(CERTIFICATE_REQUIREMENTS),
+        "historical_listeners": {
+            "rsa": ["server.cert", "server.key", "ca.cert"],
+            "ecdsa": ["server-ecc.cert", "server-ecc.key", "ca.cert"],
+            "note": "O listener ECDSA inicia somente quando seu certificado e sua chave existem.",
+        },
+        "note": "Existência e permissão de leitura; a presença dos arquivos não valida a conexão mTLS.",
+    }
+
+
 def frozen_integrity(host: Host, out_root: Path, current: dict[str, Any],
-                     explicit: Path | None = None, required: bool = False) -> dict[str, Any]:
-    paths: list[tuple[Path, bool]] = []
+                     explicit: Path | None = None, required: bool = False, *,
+                     target: str | None = None, require_target_plan: bool = False,
+                     certs: Path | None = None) -> dict[str, Any]:
     protocol = explicit if explicit is not None else out_root / "meta/protocol_frozen.json"
-    if explicit is not None or protocol.exists() or required:
+    paths: list[tuple[Path, bool]] = []
+    if explicit is not None or present(protocol) or required or require_target_plan:
         paths.append((protocol, True))
-    for name in ("14_integrated_band_profile", "15_provisioning_validation",
-                 "16_persistent_mtls_revocation", "17_readiness_polling_sensitivity"):
-        p = out_root / name / "plan.json"
-        if p.exists():
+    known = {out_root / rel: name for name, rel in PLAN_PATHS.items()}
+    for p in known:
+        if present(p):
             paths.append((p, False))
     # Include other complementary plan directories without scanning historical evidence.
     if out_root.is_dir():
@@ -1547,47 +1890,59 @@ def frozen_integrity(host: Host, out_root: Path, current: dict[str, Any],
         except OSError:
             pass
 
-    if not paths:
-        return {"status": "not_frozen", "checks": [], "sources_sha256": {},
-                "note": "A auditoria pode preceder o congelamento; nenhum protocolo foi criado."}
-
-    checks = []
-    hashes = {}
+    checks: list[dict[str, Any]] = []
+    hashes: dict[str, Any] = {}
+    records: dict[str, Any] = {}
+    certificate_checks: list[dict[str, Any]] = []
+    git = current.get("git") or {}
+    docker = current.get("docker") or {}
 
     def check(source: str, field: str, expected: Any, actual: Any) -> None:
         ok = expected is not None and actual is not None and expected == actual
         checks.append({"source": source, "field": field, "expected": expected,
                        "current": actual, "passed": ok})
 
-    for path, is_protocol in paths:
-        source = str(path)
-        hashes[source] = host.digest(path)
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("expected object")
-        except (OSError, ValueError):
-            check(source, "readable_frozen_record", True, False)
-            continue
-        git = current.get("git") or {}
-        docker = current.get("docker") or {}
-        if is_protocol:
-            check(source, "image_id", data.get("image_id"), docker.get("image_id"))
-            check(source, "commit", data.get("host_commit"), git.get("commit"))
-            if "image_tag" in data:
-                check(source, "image_tag", data.get("image_tag"), docker.get("image_tag"))
-        else:
-            for key in ("image_id", "expected_image_id"):
-                if key in data:
-                    check(source, key, data[key], docker.get("image_id"))
-            if "commit" in data:
-                check(source, "commit", data["commit"], git.get("commit"))
-            if "image_tag" in data:
-                check(source, "image_tag", data["image_tag"], docker.get("image_tag"))
-            if "protocol_sha256" in data:
-                check(source, "protocol_sha256", data["protocol_sha256"],
-                      host.digest(out_root / "meta/protocol_frozen.json"))
+    def truth(source: str, field: str, condition: Any) -> None:
+        check(source, field, True, bool(condition))
 
+    def read_record(path: Path) -> dict[str, Any]:
+        if private_key_path(path):
+            raise ValueError("private key cannot be an audit record")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("expected object")
+        return data
+
+    if require_target_plan:
+        if target not in PLAN_PATHS:
+            truth(str(out_root), "target_plan_identified", False)
+        else:
+            p = out_root / PLAN_PATHS[target]
+            truth(str(p), "required_target_plan", present(p))
+
+    if not paths and not checks:
+        return {"status": "not_frozen", "phase": "initial_unfrozen", "checks": [],
+                "sources_sha256": {}, "records": {}, "certificate_checks": [],
+                "note": "A auditoria pode preceder o congelamento; nenhum protocolo foi criado."}
+
+    protocol_data: dict[str, Any] | None = None
+    if present(protocol):
+        try:
+            protocol_data = read_record(protocol)
+        except (OSError, ValueError):
+            protocol_data = None
+
+    def repo_file(rel: str) -> Path | None:
+        if not isinstance(rel, str) or not rel:
+            return None
+        file = host.repo / rel
+        return file if within(file, host.repo) and not private_key_path(file) else None
+
+    def repo_digest(rel: str) -> str | None:
+        file = repo_file(rel)
+        return public_digest(host, file) if file is not None else None
+
+    def script_mapping(source: str, data: dict[str, Any], campaign: str | None) -> None:
         for key in ("script_sha256", "scripts"):
             mapping = data.get(key)
             if mapping is None:
@@ -1597,23 +1952,415 @@ def frozen_integrity(host: Host, out_root: Path, current: dict[str, Any],
                 continue
             for rel, expected in mapping.items():
                 candidate = rel
-                if "/" not in rel and (host.repo / "benchmarks/load" / rel).is_file():
-                    candidate = f"benchmarks/load/{rel}"
-                file = host.repo / candidate
-                actual = host.digest(file) if within(file, host.repo) else None
-                if expected is None and actual is None:
+                if campaign == "integrated_band_profile" or (
+                        "/" not in rel and (host.repo / "benchmarks/load" / rel).is_file()):
+                    if "/" not in rel:
+                        candidate = f"benchmarks/load/{rel}"
+                file = repo_file(candidate)
+                actual = public_digest(host, file) if file is not None else None
+                if campaign is None and expected is None and actual is None \
+                        and file is not None and not present(file):
                     continue
                 check(source, f"file:{candidate}", expected, actual)
-        profiles = data.get("profile_sha256")
-        if isinstance(profiles, dict):
-            for name, expected in profiles.items():
-                rel = name if "/" in name else f"benchmarks/profiles/{name}.json"
-                file = host.repo / rel
-                check(source, f"profile:{rel}", expected,
-                      host.digest(file) if within(file, host.repo) else None)
+                if campaign is not None and protocol_data is not None:
+                    general = protocol_data.get("script_sha256")
+                    if isinstance(general, dict) and candidate in general:
+                        check(source, f"protocol_file:{candidate}", general[candidate], expected)
+
+    def certificate_check(source: str, campaign: str, name: str, expected: Any) -> None:
+        if name not in PUBLIC_CERTS:
+            truth(source, "public_certificate_reference", False)
+            return
+        path = certs / name if certs is not None else None
+        status = "missing"
+        actual = None
+        if path is not None and present(path):
+            try:
+                if private_key_path(path):
+                    status = "invalid"
+                else:
+                    actual = public_digest(host, path)
+                    if actual is None:
+                        status = "inaccessible"
+                    elif not isinstance(expected, str) or actual != expected:
+                        status = "mismatch"
+                    else:
+                        status = "match"
+            except (OSError, RuntimeError):
+                status = "inaccessible"
+        certificate_checks.append({
+            "source": source, "target": campaign, "file": name,
+            "expected": expected if isinstance(expected, str) else None,
+            "current": actual, "status": status,
+        })
+
+    def integrated(source: str, data: dict[str, Any], plan: dict[str, Any],
+                   hasher: Any, producer: types.ModuleType) -> None:
+        config = plan["configuration"]
+        profiles = plan["profiles"]
+        if not isinstance(config, dict) or not isinstance(profiles, dict):
+            raise ValueError("invalid integrated plan")
+        keys = {"A", "B", "C", "C_replacement"}
+        truth(source, "profiles.keys", set(profiles) == keys)
+        refs = config.get("profiles")
+        if not isinstance(refs, dict):
+            raise ValueError("invalid profile configuration")
+        truth(source, "configuration.profiles.keys", set(refs) == keys)
+        required_config = (
+            "seed", "repeats", "conditions", "order", "image", "base_port",
+            "populations", "profiles", "profile_delivery",
+        )
+        truth(source, "configuration.fields", all(k in config for k in required_config))
+        if not all(k in config for k in required_config):
+            return
+        truth(source, "configuration.seed", type(config["seed"]) is int and config["seed"] >= 0)
+        truth(source, "configuration.repeats",
+              type(config["repeats"]) is int and config["repeats"] > 0)
+        populations = config["populations"]
+        truth(source, "configuration.populations",
+              isinstance(populations, dict) and set(populations) == {"A", "B", "C"}
+              and all(type(v) is int and v > 0 for v in populations.values()))
+        conditions = config["conditions"]
+        truth(source, "configuration.conditions",
+              isinstance(conditions, list) and bool(conditions)
+              and all(c in ("selective", "joint") for c in conditions))
+        truth(source, "configuration.order", config["order"] in ("randomized", "fixed"))
+        truth(source, "configuration.profile_delivery",
+              config["profile_delivery"] in ("file", "builtin"))
+        if (type(config["seed"]) is int and type(config["repeats"]) is int
+                and 0 < config["repeats"] <= 100000 and isinstance(conditions, list)):
+            check(source, "schedule_configuration", hasher(producer.build_schedule(config)),
+                  hasher(plan["schedule"]))
+        check(source, "image_tag", config["image"], docker.get("image_tag"))
+        if protocol_data is not None:
+            check(source, "protocol.image_tag", protocol_data.get("image_tag"), config["image"])
+
+        domain = extract_source(host.repo / "domain/band_profile.py")
+        for key in ("A", "B", "C", "C_replacement"):
+            profile = profiles.get(key)
+            prefix = f"profiles.{key}"
+            fields = ("profile_id", "source", "source_sha256", "normalized_sha256",
+                      "synthetic", "delivery", "configuration", "normalized_configuration")
+            if not isinstance(profile, dict) or not all(f in profile for f in fields):
+                truth(source, prefix + ".structure", False)
+                continue
+            original = profile["configuration"]
+            normalized = profile["normalized_configuration"]
+            if not isinstance(original, dict) or not isinstance(normalized, dict):
+                truth(source, prefix + ".structure", False)
+                continue
+            check(source, prefix + ".normalized_sha256", profile["normalized_sha256"],
+                  hasher(normalized))
+            check(source, prefix + ".normalization", hasher(normalized),
+                  hasher(domain.profile_from_mapping(original).to_mapping()))
+            check(source, prefix + ".profile_id", profile["profile_id"],
+                  str(original.get("profile_id")))
+            reference = refs.get(key)
+            if not isinstance(reference, str) or not reference.strip():
+                truth(source, prefix + ".configuration_reference", False)
+                continue
+            delivery = profile["delivery"]
+            if delivery == "BAND_PROFILE":
+                factories = {
+                    "cbrs_winnforum": domain.cbrs_winnforum_profile,
+                    "br_anatel_privativa": domain.br_anatel_privativa_profile,
+                }
+                truth(source, prefix + ".delivery",
+                      config["profile_delivery"] == "builtin" and reference in factories)
+                check(source, prefix + ".source", reference, profile["source"])
+                truth(source, prefix + ".source_sha256", profile["source_sha256"] is None)
+                if reference in factories:
+                    check(source, prefix + ".builtin", hasher(normalized),
+                          hasher(factories[reference]().to_mapping()))
+            elif delivery == "BAND_PROFILE_FILE":
+                builtin = (config["profile_delivery"] == "builtin"
+                           and reference in ("cbrs_winnforum", "br_anatel_privativa"))
+                truth(source, prefix + ".delivery", not builtin)
+                ref = Path(reference).expanduser()
+                candidates = [ref] if ref.is_absolute() else [
+                    host.repo / ref,
+                    host.repo / "benchmarks/profiles" / f"{reference}.json",
+                    host.repo / "benchmarks/integrated_profiles" / f"{reference}.json",
+                ]
+                found = next((p.resolve() for p in candidates if p.is_file()), None)
+                check(source, prefix + ".source", profile["source"],
+                      str(found) if found is not None else None)
+                actual = public_digest(host, found) if found is not None else None
+                check(source, prefix + ".source_sha256", profile["source_sha256"], actual)
+                if found is not None and actual is not None:
+                    content = json.loads(found.read_text(encoding="utf-8"))
+                    check(source, prefix + ".configuration", hasher(original), hasher(content))
+                    if protocol_data is not None and within(found, host.repo):
+                        rel = str(found.relative_to(host.repo))
+                        general = protocol_data.get("script_sha256")
+                        if isinstance(general, dict) and rel in general:
+                            check(source, f"protocol_file:{rel}", general[rel],
+                                  profile["source_sha256"])
+            else:
+                truth(source, prefix + ".delivery", False)
+
+    def execution_manifests(source: str, campaign: str, data: dict[str, Any]) -> None:
+        locations = {
+            "integrated_band_profile": "14_integrated_band_profile/attempt_*/manifest.json",
+            "provisioning_validation": "15_provisioning_validation/container_concurrency_manifest.json",
+            "persistent_mtls_revocation": "16_persistent_mtls_revocation/manifest.json",
+            "readiness_polling_sensitivity": "17_readiness_polling_sensitivity/manifest.json",
+        }
+        for path in sorted(out_root.glob(locations[campaign])):
+            manifest_source = str(path)
+            try:
+                manifest = read_record(path)
+            except (OSError, ValueError):
+                truth(manifest_source, "readable_execution_manifest", False)
+                continue
+            check(manifest_source, "plan_sha256", data.get("plan_sha256"),
+                  manifest.get("plan_sha256"))
+            if campaign == "readiness_polling_sensitivity":
+                image, commit = manifest.get("image_id"), manifest.get("commit")
+            else:
+                image = get(manifest, "image.id")
+                commit = (manifest.get("commit") if campaign == "integrated_band_profile"
+                          else get(manifest, "git.commit"))
+            # P0-01 writes an initial manifest before resolving the image.
+            initial = campaign == "integrated_band_profile" and manifest.get("status") in (
+                "preparing", "preparation_failed", "failed", "interrupted")
+            if image is not None or not initial:
+                check(manifest_source, "image_id", image, docker.get("image_id"))
+            if commit is not None or not initial:
+                check(manifest_source, "commit", commit, git.get("commit"))
+            if campaign in ("integrated_band_profile", "provisioning_validation"):
+                fingerprint = (get(manifest, "environment.certs_fingerprint")
+                               if campaign == "integrated_band_profile"
+                               else manifest.get("certs_fingerprint"))
+                if fingerprint is not None:
+                    certificate_check(manifest_source, campaign, "ca.cert", fingerprint)
+
+    def validate_plan(path: Path, data: dict[str, Any]) -> None:
+        source = str(path)
+        campaign = known.get(path)
+        if campaign is None:
+            truth(source, "recognized_frozen_structure", False)
+            return
+        if campaign == "integrated_band_profile":
+            plan = data.get("plan")
+            if not isinstance(plan, dict):
+                truth(source, "recognized_frozen_structure", False)
+                return
+            producer_path = host.repo / "benchmarks/load/integrated_band_profile_plan.py"
+            producer = extract_source(producer_path, {"canonical_hash", "build_schedule"})
+            hasher = producer.canonical_hash
+            identity = ("experiment_id", campaign)
+            script_key = "scripts"
+        else:
+            plan = data
+            producer_path = host.repo / "benchmarks/load/provisioning_validation.py"
+            producer = extract_source(producer_path, {"digest"})
+            hasher = producer.digest
+            identity = ("campaign_id" if campaign == "provisioning_validation"
+                        else "experiment", campaign)
+            script_key = ("scripts" if campaign == "readiness_polling_sensitivity"
+                          else "script_sha256")
+            truth(source, "created_utc",
+                  isinstance(data.get("created_utc"), str) and bool(data["created_utc"]))
+
+        check(source, "experiment", identity[1], plan.get(identity[0]))
+        absent = [field for field in PLAN_FIELDS[campaign] if field not in plan]
+        truth(source, "recognized_frozen_structure", not absent)
+        if absent:
+            checks[-1]["missing_fields"] = absent
+            return
+        body = plan if campaign == "integrated_band_profile" else {
+            k: v for k, v in data.items() if k not in ("created_utc", "plan_sha256")
+        }
+        check(source, "plan_sha256", data.get("plan_sha256"), hasher(body))
+        schedule = plan["schedule"]
+        truth(source, "schedule.structure",
+              isinstance(schedule, list) and bool(schedule)
+              and all(isinstance(item, dict) for item in schedule))
+
+        mapping = data.get(script_key)
+        truth(source, "scripts.complete",
+              isinstance(mapping, dict)
+              and set(PLAN_SCRIPTS[campaign]).issubset(mapping)
+              and all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)
+                      for v in mapping.values()))
+        script_mapping(source, data, campaign)
+
+        if campaign == "integrated_band_profile":
+            integrated(source, data, plan, hasher, producer)
+        else:
+            for key in ("image_id", "expected_image_id"):
+                if key in plan:
+                    # P0-02 and P0-03 producers allow an unspecified image ID.
+                    if key == "expected_image_id" and plan[key] is None:
+                        continue
+                    check(source, key, plan[key], docker.get("image_id"))
+                    if protocol_data is not None:
+                        check(source, "protocol." + key, protocol_data.get("image_id"), plan[key])
+            if "commit" in plan:
+                check(source, "commit", plan["commit"], git.get("commit"))
+                if protocol_data is not None:
+                    check(source, "protocol.commit", protocol_data.get("host_commit"),
+                          plan["commit"])
+            if "image_tag" in plan:
+                check(source, "image_tag", plan["image_tag"], docker.get("image_tag"))
+                if protocol_data is not None:
+                    check(source, "protocol.image_tag", protocol_data.get("image_tag"),
+                          plan["image_tag"])
+
+        if campaign == "provisioning_validation":
+            populations = plan["population_sha256_by_block"]
+            truth(source, "population_sha256_by_block",
+                  isinstance(populations, dict) and bool(populations))
+            if isinstance(populations, dict) and isinstance(schedule, list):
+                truth(source, "schedule.populations", all(
+                    isinstance(item, dict)
+                    and item.get("population_sha256") is not None
+                    and item.get("population_sha256") == populations.get(str(item.get("repeat")))
+                    for item in schedule))
+            check(source, "planned_deployments", plan["planned_deployments"],
+                  len(schedule) if isinstance(schedule, list) else None)
+            calibration = plan["calibration"]
+            if not isinstance(calibration, dict):
+                truth(source, "calibration.structure", False)
+            else:
+                runs = calibration.get("runs")
+                selection = calibration.get("selection")
+                check(source, "calibration.runs_sha256", calibration.get("runs_sha256"),
+                      repo_digest(runs) if isinstance(runs, str) else None)
+                manifest_rel = (str(Path(runs).with_name("container_concurrency_manifest.json"))
+                                if isinstance(runs, str) else None)
+                check(source, "calibration.manifest_sha256", calibration.get("manifest_sha256"),
+                      repo_digest(manifest_rel) if manifest_rel else None)
+                check(source, "calibration.selection_sha256", calibration.get("selection_sha256"),
+                      repo_digest(selection) if isinstance(selection, str) else None)
+            if protocol_data is not None:
+                truth(source, "protocol.smoke", protocol_data.get("smoke", 0) == 0)
+                p4 = get(protocol_data, "params.P4")
+                limits = plan["limits"]
+                if isinstance(p4, dict):
+                    truth(source, "protocol.P4", isinstance(limits, dict) and all(
+                        p4.get(k) == limits.get(k) for k in
+                        ("startup_sec", "provisioning_sec", "grant_batch_p95_ms", "memory_mb")))
+
+        elif campaign == "persistent_mtls_revocation":
+            repetitions, scenarios = plan["repetitions"], plan["scenarios"]
+            valid = (type(repetitions) is int and 0 < repetitions <= 100000
+                     and isinstance(scenarios, list) and bool(scenarios)
+                     and all(s in ("A", "B", "C") for s in scenarios))
+            truth(source, "repetitions_and_scenarios", valid)
+            if valid:
+                expected_schedule = [
+                    {"key": f"{s}{r:03d}", "scenario": s, "repetition": r}
+                    for r in range(1, repetitions + 1) for s in scenarios
+                ]
+                check(source, "schedule_configuration", hasher(expected_schedule), hasher(schedule))
+            if protocol_data is not None:
+                truth(source, "protocol.smoke", protocol_data.get("smoke", 0) == 0)
+
+        elif campaign == "readiness_polling_sensitivity":
+            profiles = plan["profile_sha256"]
+            truth(source, "profile_sha256.structure",
+                  isinstance(profiles, dict)
+                  and set(profiles) == {"cbrs_winnforum", "br_anatel_privativa"})
+            if isinstance(profiles, dict):
+                for name, expected in profiles.items():
+                    rel = name if "/" in name else f"benchmarks/profiles/{name}.json"
+                    check(source, f"profile:{rel}", expected, repo_digest(rel))
+                    if protocol_data is not None:
+                        general = protocol_data.get("script_sha256")
+                        check(source, f"protocol_profile:{rel}",
+                              general.get(rel) if isinstance(general, dict) else None, expected)
+            cert_hashes = plan["cert_sha256"]
+            truth(source, "cert_sha256.structure",
+                  isinstance(cert_hashes, dict) and set(cert_hashes) == set(PUBLIC_CERTS))
+            if isinstance(cert_hashes, dict):
+                for name, expected in cert_hashes.items():
+                    certificate_check(source, campaign, name, expected)
+            if protocol_data is not None:
+                truth(source, "protocol.smoke", protocol_data.get("smoke", 0) == 0)
+                if "out_root" in protocol_data:
+                    value = protocol_data["out_root"]
+                    truth(source, "protocol.out_root",
+                          isinstance(value, str) and Path(value).resolve() == out_root.resolve())
+                if "certs_dir" in protocol_data:
+                    value = protocol_data["certs_dir"]
+                    same = (isinstance(value, str) and certs is not None
+                            and Path(value).expanduser().resolve() == certs.expanduser().resolve())
+                    certificate_checks.append({
+                        "source": source, "target": campaign, "file": "certs_dir",
+                        "status": "match" if same else "missing" if certs is None else "mismatch",
+                    })
+
+        if "protocol_sha256" in plan:
+            check(source, "protocol_sha256", plan["protocol_sha256"], public_digest(host, protocol))
+        execution_manifests(source, campaign, data)
+
+    for path, is_protocol in paths:
+        source = str(path)
+        hashes[source] = public_digest(host, path)
+        start = len(checks)
+        try:
+            data = read_record(path)
+        except (OSError, ValueError):
+            check(source, "readable_frozen_record", True, False)
+            records[source] = {"status": "invalid", "kind": "protocol" if is_protocol else "plan"}
+            continue
+        try:
+            if is_protocol:
+                check(source, "image_id", data.get("image_id"), docker.get("image_id"))
+                check(source, "commit", data.get("host_commit"), git.get("commit"))
+                if "image_tag" in data:
+                    check(source, "image_tag", data.get("image_tag"), docker.get("image_tag"))
+                script_mapping(source, data, None)
+                profiles = data.get("profile_sha256")
+                if profiles is not None:
+                    if not isinstance(profiles, dict):
+                        check(source, "profile_sha256", "mapping", None)
+                    else:
+                        for name, expected in profiles.items():
+                            rel = name if "/" in name else f"benchmarks/profiles/{name}.json"
+                            check(source, f"profile:{rel}", expected, repo_digest(rel))
+            else:
+                validate_plan(path, data)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError,
+                SyntaxError, RuntimeError, ImportError) as exc:
+            checks.append({"source": source, "field": "interpretable_frozen_record",
+                           "expected": True, "current": False, "passed": False,
+                           "error": type(exc).__name__})
+        own = checks[start:]
+        records[source] = {
+            "kind": "protocol" if is_protocol else known.get(path, "unrecognized"),
+            "status": "verified" if own and all(c["passed"] for c in own) else "failed",
+        }
+        if not is_protocol and known.get(path) == "integrated_band_profile":
+            records[source]["provenance_note"] = (
+                "O plano congelado da P0-01 registra a tag da imagem; "
+                "commit e ID da imagem são registrados nos manifestos de execução."
+            )
+
+    for item in certificate_checks:
+        if item["status"] in ("mismatch", "invalid"):
+            field = f"certificate:{item['file']}"
+            checks.append({
+                "source": item["source"], "field": field,
+                "expected": item.get("expected", "matching certificate directory"),
+                "current": item.get("current"), "passed": False,
+            })
+            plan_source = str(out_root / PLAN_PATHS[item["target"]])
+            if plan_source in records:
+                records[plan_source]["status"] = "failed"
+
+    individual = any(not is_protocol for _, is_protocol in paths)
+    phase = ("target_plan_required" if require_target_plan else
+             "individual_plans_prepared" if individual else "general_protocol_frozen")
     return {
-        "status": "verified" if checks and all(c["passed"] for c in checks) else "failed",
-        "checks": checks, "sources_sha256": hashes,
+        "status": ("verified" if checks and all(c["passed"] for c in checks)
+                   and not any(c["status"] in ("mismatch", "invalid")
+                               for c in certificate_checks) else "failed"),
+        "phase": phase, "target": target, "target_plan_required": require_target_plan,
+        "checks": checks, "sources_sha256": hashes, "records": records,
+        "certificate_checks": certificate_checks,
     }
 
 
@@ -1676,7 +2423,9 @@ def transient_failures(sample: dict[str, Any], limits: dict[str, float]) -> list
 
 
 def evaluate(current: dict[str, Any], frozen: dict[str, Any],
-             limits: dict[str, float], require_image: bool = True) -> dict[str, Any]:
+             limits: dict[str, float], require_image: bool = True, *,
+             target: str = "readiness_polling_sensitivity",
+             definitive: bool = False) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
 
     def add(name: str, value: Any, passed: bool | None, criterion: Any,
@@ -1753,6 +2502,29 @@ def evaluate(current: dict[str, Any], frozen: dict[str, Any],
 
     add("docker", docker.get("available"), docker.get("available") is True, True,
         "Verifique a disponibilidade do Docker e o contexto ativo.")
+    locality = docker.get("locality") or {}
+    local = docker.get("daemon_local")
+    locality_value = {
+        "daemon_local": local,
+        "status": locality.get("status", "unknown"),
+        "evidence_level": locality.get("evidence_level", "none"),
+        "transport": locality.get("transport", "unknown"),
+        "mode": docker.get("mode"),
+        "reasons": locality.get("reasons") or (
+            [] if local is True else ["locality_evidence_unavailable"]),
+    }
+    add("docker_locality", locality_value,
+        True if local is True and docker.get("available") is True else
+        False if local is False else None,
+        "Docker daemon on the monitored host",
+        "Verifique manualmente o contexto Docker ativo; a campanha complementar requer "
+        "um daemon local, rootful ou rootless, no computador monitorado.")
+    differences = locality.get("configuration_differences") or []
+    if differences:
+        add("docker_configuration", differences, False,
+            "Docker context and environment configuration",
+            "Confira a diferença entre o contexto Docker e as variáveis de ambiente; "
+            "a localidade do endpoint efetivo é avaliada separadamente.", mandatory=False)
     image_status = docker.get("image_status")
     add("docker_image", {"tag": docker.get("image_tag"), "id": docker.get("image_id"),
                          "status": image_status},
@@ -1839,11 +2611,64 @@ def evaluate(current: dict[str, Any], frozen: dict[str, Any],
         "Verifique se os serviços de atualização residentes estão apenas aguardando ou executando trabalho.",
         mandatory=False)
 
-    certs = get(current, "certificates.required_files_present", {}) or {}
-    add("certificates", certs, bool(certs) and all(certs.values()),
-        "certificate files present for subsequent campaign",
+    inventory = current.get("certificates") or {}
+    requirements = CERTIFICATE_REQUIREMENTS[target]
+    files = inventory.get("files")
+    if isinstance(files, dict):
+        accessible = {name: bool((files.get(name) or {}).get("readable")) for name in ALL_CERTS}
+    else:
+        accessible = dict(inventory.get("required_files_present") or {})
+    needed = requirements["execution"]
+    certs = {name: bool(accessible.get(name)) for name in needed}
+    freeze_ready = all(accessible.get(name) for name in requirements["freeze"])
+    execution_ready = all(certs.values())
+    add("certificates", {
+        "target": target, "files": certs,
+        "freeze_ready": freeze_ready, "execution_ready": execution_ready,
+        "generated_at_runtime": requirements["generated_at_runtime"],
+        "mtls_connection_verified": False,
+    }, execution_ready,
+        "certificate files present and readable for selected campaign",
         "Prepare ou indique o diretório de certificados mTLS antes de executar a campanha.",
-        mandatory=False)
+        mandatory=definitive,
+        not_applicable=target == "persistent_mtls_revocation")
+
+    if target == "persistent_mtls_revocation":
+        fixture = inventory.get("temporary_pki_fixture_available")
+        crypto = packages.get("cryptography")
+        add("temporary_pki", {
+            "fixture_available": fixture, "cryptography_available": bool(crypto),
+            "generated_at_runtime": True,
+        }, bool(fixture and crypto),
+            "dependencies for disposable laboratory PKI",
+            "Verifique a disponibilidade da fixture de PKI temporária e da biblioteca cryptography.",
+            mandatory=definitive)
+    else:
+        ecc_cert = bool(accessible.get("server-ecc.cert"))
+        ecc_key = bool(accessible.get("server-ecc.key"))
+        if target == "readiness_polling_sensitivity" or ecc_cert != ecc_key:
+            add("ecdsa_listener", {"server-ecc.cert": ecc_cert, "server-ecc.key": ecc_key},
+                ecc_cert and ecc_key,
+                "complete ECDSA pair to reproduce historical dual listeners",
+                "Para reproduzir os dois listeners históricos, disponibilize server-ecc.cert "
+                "e server-ecc.key; o transporte RSA deste estágio não depende do listener ECDSA.",
+                mandatory=False)
+
+    public_checks = frozen.get("certificate_checks") or []
+    for index, item in enumerate(public_checks):
+        state = item["status"]
+        if state == "match":
+            continue
+        relevant = item.get("target") == target
+        mandatory = state in ("mismatch", "invalid") or (definitive and relevant)
+        add(f"certificate_integrity:{item['target']}:{item['file']}" if
+            sum(1 for c in public_checks if c.get("target") == item.get("target")
+                and c.get("file") == item.get("file")) == 1 else
+            f"certificate_integrity:{item['target']}:{item['file']}:{index}",
+            item, False if state in ("mismatch", "invalid") else None,
+            "public certificates match frozen evidence",
+            "Verifique o diretório e os certificados públicos utilizados pela campanha congelada.",
+            mandatory=mandatory)
 
     throttle = get(current, "cpu.throttling.cooling_devices", []) or []
     active_cooling = [c for c in throttle if c.get("type") in ("Processor", "Fan")
@@ -1854,20 +2679,55 @@ def evaluate(current: dict[str, Any], frozen: dict[str, Any],
 
     blockers = [c for c in checks if c["severity"] == "blocking"]
     warnings = [c for c in checks if c["severity"] == "warning"]
-    return {
+    result = {
         "status": "ready" if not blockers else "not_ready",
         "admitted": not blockers, "checks": checks,
         "blocking": [c["criterion"] for c in blockers],
         "warnings": [c["criterion"] for c in warnings],
         "limits": limits,
     }
+    result.update(readiness_details(checks, target, definitive))
+    return result
+
+
+def readiness_details(checks: list[dict[str, Any]], target: str,
+                      definitive: bool) -> dict[str, Any]:
+    def dependency(check: dict[str, Any]) -> bool:
+        name = check["criterion"]
+        return (name in ("certificates", "temporary_pki", "ecdsa_listener", "frozen_integrity")
+                or name.startswith("certificate_integrity:"))
+
+    host_blockers = [c["criterion"] for c in checks
+                     if c["severity"] == "blocking" and not dependency(c)]
+    pending = [c["criterion"] for c in checks
+               if dependency(c) and c["status"] in ("fail", "unavailable")]
+    return {
+        "host_readiness": {
+            "status": "not_ready" if host_blockers else "ready",
+            "blocking": host_blockers,
+        },
+        "campaign_dependencies": {
+            "target": target,
+            "phase": "definitive" if definitive else "preliminary",
+            "status": "pending" if pending else "ready",
+            "pending": pending,
+        },
+    }
 
 
 def stability(host: Host, limits: dict[str, float], *, wait: bool,
               timeout: float = 900.0, interval: float = 5.0,
-              initial: dict[str, Any] | None = None) -> dict[str, Any]:
+              initial: dict[str, Any] | None = None,
+              monotonic: Any = None, sleep: Any = None) -> dict[str, Any]:
+    """Check stability, counting collection time against the waiting deadline.
+
+    A sample completing exactly at the deadline may pass. A later sample is
+    retained but rejected. The final inventory is a separate reassessment.
+    """
+    clock = monotonic if monotonic is not None else time.perf_counter
+    pause = sleep if sleep is not None else time.sleep
     started = utc()
-    t0 = time.perf_counter()
+    t0 = clock()
     samples: list[dict[str, Any]] = []
 
     def record(sample: dict[str, Any]) -> list[str]:
@@ -1875,7 +2735,7 @@ def stability(host: Host, limits: dict[str, float], *, wait: bool,
         samples.append({
             "check": len(samples) + 1,
             "timestamp_utc": sample.get("timestamp_utc") or utc(),
-            "elapsed_sec": round(time.perf_counter() - t0, 3),
+            "elapsed_sec": round(clock() - t0, 3),
             "temperature_c": get(sample, "temperature.value_c"),
             "temperature_sensor": get(sample, "temperature.sensor"),
             "temperature_fallback": get(sample, "temperature.fallback"),
@@ -1894,7 +2754,7 @@ def stability(host: Host, limits: dict[str, float], *, wait: bool,
         common = host.common
         originals = {name: getattr(common, name) for name in
                      ("host_load_snapshot", "cpu_freq_snapshot", "thermal_throttling_hints",
-                      "git_snapshot", "time")}
+                      "git_snapshot")}
 
         def capture() -> dict[str, Any]:
             sample = load_sample(host, snapshot_fn=originals["host_load_snapshot"])
@@ -1914,31 +2774,27 @@ def stability(host: Host, limits: dict[str, float], *, wait: bool,
                 raw["loadavg_1m"] = max(raw["loadavg_1m"], limits["max_load_1m"] + 1)
             return raw
 
-        class Clock:
-            @staticmethod
-            def perf_counter() -> float:
-                return time.perf_counter()
-
-            @staticmethod
-            def sleep(seconds: float) -> None:
-                remaining = timeout - (time.perf_counter() - t0)
-                time.sleep(max(0.0, min(seconds, remaining)))
+        def bounded_sleep(seconds: float) -> None:
+            remaining = timeout - (clock() - t0)
+            delay = max(0.0, min(seconds, remaining))
+            if delay > 0:
+                pause(delay)
 
         try:
             common.host_load_snapshot = capture
             common.cpu_freq_snapshot = lambda: {}
             common.thermal_throttling_hints = lambda: {}
             common.git_snapshot = lambda *a, **k: {}
-            common.time = Clock()
             common.wait_thermal_gate(
                 max_tctl_c=limits["max_temp_c"], max_load1=limits["max_load_1m"],
                 max_cpu_pct=limits["max_cpu_busy_pct"], poll_sec=interval,
-                timeout_sec=timeout, out_path=None, label="host_ready")
+                timeout_sec=timeout, out_path=None, label="host_ready",
+                monotonic=clock, sleep=bounded_sleep, clamp_sleep_to_deadline=True)
         finally:
             for name, original in originals.items():
                 setattr(common, name, original)
 
-    elapsed = time.perf_counter() - t0
+    elapsed = clock() - t0
     passed = bool(samples and samples[-1]["passed"])
     timed_out = bool(wait and (not passed or elapsed > timeout))
     reasons = list(samples[-1]["reasons"]) if samples else ["no_samples"]
@@ -1957,6 +2813,10 @@ def stability(host: Host, limits: dict[str, float], *, wait: bool,
             "max_cpu_busy_pct": limits["max_cpu_busy_pct"],
             "swap_activity": False, "consecutive_samples": 1,
         },
+        "deadline_policy": (
+            "O tempo de coleta conta no prazo. Leituras concluídas após o prazo são "
+            "registradas e não aprovam a espera; o inventário final é uma reavaliação separada."
+        ),
         "samples": samples,
     }
 
@@ -2068,9 +2928,12 @@ def run_audit(host: Host, args: argparse.Namespace) -> tuple[int, Path, dict[str
             "passed": not final_failures, "reasons": final_failures,
         }
 
+    require_target = bool(getattr(args, "require_target_plan", False))
     frozen = frozen_integrity(host, out_root, current, args.frozen_protocol,
-                              args.require_frozen)
-    readiness = evaluate(current, frozen, limits, require_image=not args.image_optional)
+                              args.require_frozen, target=args.target,
+                              require_target_plan=require_target, certs=args.certs_dir)
+    readiness = evaluate(current, frozen, limits, require_image=not args.image_optional,
+                         target=args.target, definitive=require_target)
     extra = []
     if wait and not stable["passed"]:
         extra.append({
@@ -2098,6 +2961,7 @@ def run_audit(host: Host, args: argparse.Namespace) -> tuple[int, Path, dict[str
         readiness["blocking" if check["severity"] == "blocking" else "warnings"].append(check["criterion"])
     readiness["admitted"] = not readiness["blocking"]
     readiness["status"] = "ready" if readiness["admitted"] else "not_ready"
+    readiness.update(readiness_details(readiness["checks"], args.target, require_target))
 
     comparison = compare(host, baseline, current)
     provenance = {
@@ -2137,6 +3001,9 @@ def run_audit(host: Host, args: argparse.Namespace) -> tuple[int, Path, dict[str
 def print_summary(directory: Path, readiness: dict[str, Any]) -> None:
     print(f"Modo: {readiness['mode']}")
     print(f"Prontidão operacional: {readiness['status']}")
+    if "host_readiness" in readiness:
+        print(f"Prontidão do computador: {readiness['host_readiness']['status']}")
+        print(f"Dependências da campanha: {readiness['campaign_dependencies']['status']}")
     comp = readiness["comparability"]
     print(f"Comparabilidade histórica: {comp['status']} "
           f"({comp['difference_count']} diferenças; {comp['unavailable_count']} indisponíveis)")
@@ -2161,17 +3028,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--python", default=os.environ.get("PY") or str(ROOT / ".venv/bin/python"))
     p.add_argument("--certs-dir", type=Path,
                    default=Path(os.environ["CERTS_DIR"]) if os.environ.get("CERTS_DIR") else None)
-    p.add_argument("--target", choices=tuple(TARGETS), default="readiness_polling_sensitivity")
+    p.add_argument("--target", choices=tuple(TARGETS), default=None,
+                   help="Campaign stage (default: readiness_polling_sensitivity).")
     p.add_argument("--port", type=int, action="append",
                    help="Override target ports; may be repeated.")
     p.add_argument("--wait", action="store_true", help="Wait for stability in host_ready mode.")
     p.add_argument("--timeout", type=float, default=900.0)
     p.add_argument("--interval", type=float, default=5.0)
     p.add_argument("--frozen-protocol", type=Path)
-    p.add_argument("--require-frozen", action="store_true")
+    p.add_argument("--require-frozen", action="store_true",
+                   help="Require the general frozen protocol.")
+    p.add_argument("--require-target-plan", action="store_true",
+                   help="Require the general protocol, the selected stage's plan and its execution dependencies.")
     p.add_argument("--image-optional", action="store_true",
                    help="Do not require an image for a stage that does not use one.")
     args = p.parse_args(argv)
+    if args.require_target_plan and args.target is None:
+        p.error("--require-target-plan requires an explicit --target")
+    if args.target is None:
+        args.target = "readiness_polling_sensitivity"
     env_wait = os.environ.get("WAIT_FOR_STABILITY", "0")
     if env_wait not in ("0", "1"):
         p.error("WAIT_FOR_STABILITY must be 0 or 1")
