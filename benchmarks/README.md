@@ -46,6 +46,9 @@ PREPARE_ONLY=1 ./scripts/evaluate.sh provisioning_validation
 ./scripts/evaluate.sh provisioning_validation
 # Após interrupção ou falha de infraestrutura:
 RESUME=1 ./scripts/evaluate.sh provisioning_validation
+# Após corrigir a infraestrutura, se uma imagem divergente interrompeu a campanha:
+RESUME=1 RECOVER_IMAGE_MISMATCH="infraestrutura corrigida" \
+  ./scripts/evaluate.sh provisioning_validation
 
 .venv/bin/python analysis/provisioning_validation.py \
   --campaign "$OUT_ROOT/15_provisioning_validation" \

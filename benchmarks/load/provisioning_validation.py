@@ -53,9 +53,13 @@ PERSISTENCE = "sqlite_file_full"
 RETRYABLE = frozenset({"preparation", "harness", "interrupted"})
 EXTRA_FIELDS = [
     "campaign_id", "phase", "block_id", "base_seed", "deployment_id",
-    "devices_per_instance", "population_sha256", "devices_unaccounted",
-    "status", "failure_class", "persistence", "persistence_verified",
-    "image_id", "commit", "memory_sampling_limitation",
+    "devices_per_instance", "population_sha256",
+    *ccb.OPERATION_FIELDS, "devices_unaccounted", "load_complete", "load_pattern",
+    "system_failure", "status", "failure_class", "persistence", "persistence_verified",
+    "persistence_configuration", "persistence_evidence", "persistence_durability",
+    "persistence_details",
+    "image_id", "expected_image_id", "observed_image_ids", "image_verification_status",
+    "commit", "memory_sampling_limitation",
 ]
 MEMORY_LIMITATION = (
     "sampled docker stats container memory at 0.5 s; incomplete sweeps discarded; "
@@ -159,7 +163,7 @@ def population(seed: int, k: int, total: int = 1500) -> list[dict[str, Any]]:
     return devices
 
 
-def build_plan(seed: int = DEFAULT_SEED) -> dict[str, Any]:
+def build_plan(seed: int = DEFAULT_SEED, expected_image_id: str | None = None) -> dict[str, Any]:
     if seed < 0:
         raise ValueError("seed must be non-negative")
     selection = read_json(SELECTION)
@@ -210,6 +214,7 @@ def build_plan(seed: int = DEFAULT_SEED) -> dict[str, Any]:
     return {
         "campaign_id": CAMPAIGN,
         "phase": "independent_validation",
+        "expected_image_id": expected_image_id,
         "scenario": "A",
         "total_devices": 1500,
         "population_mode": "fixed_total",
@@ -289,30 +294,181 @@ def freeze(out: Path, plan: dict[str, Any]) -> dict[str, Any]:
     return frozen
 
 
+EQUIVALENT_CONNECTION = "post_measurement_additional_connection:database.engine"
+PERSISTENCE_LIMITATION = (
+    "configuration evidence only; power-loss safety, replication, failover and "
+    "physical durability were not demonstrated"
+)
+
+
+def instance_persistence(inst: dict[str, Any]) -> dict[str, Any]:
+    p = inst.get("persistence") or {}
+    files = p.get("database_list") or []
+    path = p.get("database_path")
+    if path is None and files and len(files[0]) >= 3:
+        path = files[0][2]
+    detail = {
+        "container": inst.get("container"),
+        "expected_database_path": inst.get("expected_database_path"),
+        "database_path": path,
+        "file_exists": p.get("file_exists"),
+        "dialect": p.get("dialect"),
+        "journal_mode": p.get("journal_mode"),
+        "synchronous": p.get("synchronous"),
+        "connection_origin": p.get("connection_origin"),
+        "configuration_source": p.get("configuration_source"),
+        "database_url_override": p.get("database_url_override"),
+        "registrations": p.get("registrations"),
+        "grants": p.get("grants"),
+        "unexpected_registrations": p.get("unexpected_registrations"),
+        "unexpected_grants": p.get("unexpected_grants"),
+    }
+    expected = inst.get("expected_database_path")
+    mismatch = bool(p.get("configuration_mismatch"))
+    mismatch |= p.get("dialect") not in (None, "sqlite")
+    mismatch |= bool(path and expected and path != expected)
+    mismatch |= p.get("journal_mode") not in (None, "delete")
+    mismatch |= p.get("synchronous") not in (None, 2)
+    mismatch |= p.get("same_file") is False
+    mismatch |= any(
+        (number(p.get(name)) or 0) > 0
+        for name in ("unexpected_registrations", "unexpected_grants")
+    )
+    mismatch |= bool(inst.get("persistence_deployment_mismatch"))
+
+    required = (
+        "database_path", "file_exists", "dialect", "journal_mode", "synchronous",
+        "connection_origin", "registrations", "grants",
+    )
+    sufficient = (
+        all(detail[name] is not None for name in required)
+        and detail["file_exists"] is True
+        and detail["connection_origin"] == EQUIVALENT_CONNECTION
+        and p.get("same_file") is True
+        and p.get("unexpected_registrations") == 0
+        and p.get("unexpected_grants") == 0
+        and not inst.get("identity_unavailable")
+    )
+    evidence = (
+        "mismatch" if mismatch else
+        "inspected_equivalent_connection" if sufficient else "unavailable"
+    )
+    detail["evidence"] = evidence
+    return detail
+
+
+def persistence_evidence(instances: list[dict[str, Any]], k: int) -> str:
+    states = [instance_persistence(inst)["evidence"] for inst in instances]
+    if "mismatch" in states:
+        return "mismatch"
+    if len(states) == k and k > 0 and all(
+        state == "inspected_equivalent_connection" for state in states
+    ):
+        return "inspected_equivalent_connection"
+    return "unavailable"
+
+
 def persistence_status(instances: list[dict[str, Any]], k: int) -> tuple[str | None, bool | None]:
-    if len(instances) != k:
-        return None, None
-    unknown = False
-    for inst in instances:
-        p = inst.get("persistence")
-        if not p:
-            unknown = True
-            continue
-        files = p.get("database_list") or []
-        path = files[0][2] if files and len(files[0]) >= 3 else ""
-        valid = (
-            p.get("dialect") == "sqlite"
-            and bool(path)
-            and path == inst.get("expected_database_path")
-            and p.get("file_exists") is True
-            and p.get("journal_mode") == "delete"
-            and p.get("synchronous") == 2
+    evidence = persistence_evidence(instances, k)
+    if evidence == "mismatch":
+        return "mismatch", False
+    if evidence == "inspected_equivalent_connection":
+        return PERSISTENCE, True
+    return None, None
+
+
+def image_verification(
+    capture: dict[str, Any], k: int, expected: str, run_id: str,
+) -> dict[str, Any]:
+    instances = capture.get("instances") or []
+    names = capture.get("containers") or []
+    created = capture.get("created_container_ids") or []
+    observed: list[str | None] = []
+    container_ids: list[str | None] = []
+    complete = len(instances) == k
+    for i in range(k):
+        inst = instances[i] if i < len(instances) else {}
+        container_id = inst.get("container_id")
+        owned = (
+            bool(container_id)
+            and inst.get("owner_run_id") == run_id
+            and i < len(names) and inst.get("container") == names[i]
+            and (
+                # Docker may create the container before a timeout prevents
+                # recording its ID; the unique ownership label still identifies it.
+                i == len(created)
+                or (i < len(created) and bool(created[i]) and created[i] == container_id)
+            )
         )
-        if not valid:
-            return "mismatch", False
-    if unknown:
-        return None, None
-    return PERSISTENCE, True
+        if owned and container_id not in container_ids:
+            container_ids.append(container_id)
+            observed.append(inst.get("image_id") or None)
+        else:
+            container_ids.append(None)
+            observed.append(None)
+        if not observed[-1]:
+            complete = False
+    if any(image is not None and image != expected for image in observed):
+        status = "mismatch"
+    elif complete and expected:
+        status = "confirmed"
+    else:
+        status = "unavailable"
+    return {
+        "expected_image_id": expected,
+        "observed_image_ids": observed,
+        "image_verification_status": status,
+    }
+
+
+def truth(value: Any) -> bool:
+    return value is True or (isinstance(value, str) and value.lower() in ("true", "1"))
+
+
+def decoded_list(value: Any) -> list[Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    return value if isinstance(value, list) else []
+
+
+def confirmed_image(row: dict[str, Any]) -> str | None:
+    expected = row.get("expected_image_id")
+    observed = decoded_list(row.get("observed_image_ids"))
+    k = number(row.get("k_containers"))
+    if (
+        row.get("image_verification_status") == "confirmed"
+        and expected and k is not None and len(observed) == k
+        and all(image == expected for image in observed)
+        and row.get("image_id") == expected
+    ):
+        return str(expected)
+    return None
+
+
+def check_accounting(row: dict[str, Any]) -> None:
+    fields = (*ccb.OPERATION_FIELDS, "devices_ok", "devices_failed",
+              "devices_unaccounted", "total_devices")
+    values = {}
+    for field in fields:
+        value = number(row.get(field))
+        if value is None or value < 0 or not value.is_integer():
+            raise ValueError(f"invalid device accounting: {field}={row.get(field)!r}")
+        values[field] = int(value)
+    if (
+        values["devices_ok"] + values["devices_failed"] + values["devices_unaccounted"]
+        != values["total_devices"]
+    ):
+        raise ValueError("device accounting does not equal the total population")
+    for operation in ("registration", "grant"):
+        attempted = values[f"{operation}_attempted"]
+        if (
+            attempted > values["total_devices"]
+            or values[f"{operation}_success"] + values[f"{operation}_failed"] > attempted
+        ):
+            raise ValueError(f"invalid {operation} operation accounting")
 
 
 def evaluate_run(row: dict[str, Any], *, historical: bool = False) -> dict[str, Any]:
@@ -340,10 +496,13 @@ def evaluate_run(row: dict[str, Any], *, historical: bool = False) -> dict[str, 
     if historical:
         # Historical files declare persistence only in the selection analysis.
         constraints["persistence"] = "inconclusive"
-    elif verified is True and row.get("persistence") in DURABLE_PERSISTENCE:
-        constraints["persistence"] = "pass"
-    elif verified is False:
+    elif verified is False or row.get("persistence_evidence") == "mismatch":
         constraints["persistence"] = "fail"
+    elif (
+        verified is True and row.get("persistence") in DURABLE_PERSISTENCE
+        and row.get("persistence_evidence") == "inspected_equivalent_connection"
+    ):
+        constraints["persistence"] = "pass"
     else:
         constraints["persistence"] = "inconclusive"
 
@@ -353,6 +512,7 @@ def evaluate_run(row: dict[str, Any], *, historical: bool = False) -> dict[str, 
     total = number(row.get("total_devices"))
     functional_failure = (
         row.get("failure_class") == "measured_system"
+        or truth(row.get("system_failure"))
         or (failed_devices is not None and failed_devices > 0)
         or exit_code == "1"
     )
@@ -361,12 +521,39 @@ def evaluate_run(row: dict[str, Any], *, historical: bool = False) -> dict[str, 
         and ok_devices is not None and total is not None and ok_devices == total
         and failed_devices == 0
     )
+    if not historical:
+        try:
+            check_accounting(row)
+            accounting_valid = True
+        except ValueError:
+            accounting_valid = False
+        complete = (
+            complete and accounting_valid
+            and number(row.get("devices_unaccounted")) == 0
+            and truth(row.get("load_complete"))
+        )
     if functional_failure:
         constraints["functional"] = "fail"
     elif complete:
         constraints["functional"] = "pass"
     else:
         constraints["functional"] = "inconclusive"
+
+    if not historical and not confirmed_image(row):
+        if row.get("image_verification_status") == "mismatch":
+            return {
+                "values": {name: None for name, _ in CONSTRAINTS},
+                "constraints": {name: "excluded" for name in constraints},
+                "margins": {name: None for name, _ in CONSTRAINTS},
+                "complete": False,
+                "functional_failure": functional_failure,
+                "overall": "excluded_image_mismatch",
+            }
+        # Preserve observed system failures, but do not assert experimental success.
+        constraints = {
+            name: ("fail" if state == "fail" else "inconclusive")
+            for name, state in constraints.items()
+        }
 
     measured = [constraints[name] for name, _ in CONSTRAINTS] + [constraints["functional"]]
     if "fail" in measured or constraints["persistence"] == "fail":
@@ -389,8 +576,29 @@ def evaluate_run(row: dict[str, Any], *, historical: bool = False) -> dict[str, 
     }
 
 
+def image_mismatch(record: dict[str, Any]) -> bool:
+    return (
+        record.get("image_verification_status") == "mismatch"
+        or (record.get("row") or {}).get("image_verification_status") == "mismatch"
+        or record.get("failure_class") == "image_mismatch"
+    )
+
+
 def retryable(record: dict[str, Any]) -> bool:
-    return record.get("failure_class") in RETRYABLE and not record.get("system_failure")
+    capture = record.get("capture") or {}
+    row = record.get("row") or {}
+    system = (
+        record.get("system_failure")
+        or truth(row.get("system_failure"))
+        or capture.get("system_failure")
+        or capture.get("failure_class") == "measured_system"
+        or (number(row.get("devices_failed")) or 0) > 0
+        or any(w.get("system_failure") for w in capture.get("workers", []))
+    )
+    return (
+        record.get("failure_class") in RETRYABLE
+        and not system and not image_mismatch(record)
+    )
 
 
 def load_attempts(out: Path) -> list[dict[str, Any]]:
@@ -413,8 +621,19 @@ def retained_runs(plan: dict[str, Any], attempts: list[dict[str, Any]]) -> dict[
         run_ids.add(run_id)
         if attempt.get("plan_sha256") != plan["plan_sha256"]:
             raise ValueError(f"attempt belongs to another plan: {run_id}")
+        recovery = attempt.get("recovery")
         if key in retained:
-            raise ValueError(f"duplicate deployment after retained result: {key}")
+            previous = retained[key]
+            if not (
+                image_mismatch(previous)
+                and isinstance(recovery, dict)
+                and recovery.get("previous_run_id") == previous["run_id"]
+                and str(recovery.get("reason") or "").strip()
+            ):
+                raise ValueError(f"duplicate deployment after retained result: {key}")
+            del retained[key]
+        elif recovery:
+            raise ValueError(f"{key}: recovery does not follow an image mismatch")
         expected = planned[key]
         row = attempt.get("row") or {}
         if row:
@@ -422,20 +641,97 @@ def retained_runs(plan: dict[str, Any], attempts: list[dict[str, Any]]) -> dict[
                           "total_devices"):
                 if str(row.get(field)) != str(expected[field]):
                     raise ValueError(f"{key}: {field} differs from frozen plan")
+            if row.get("run_id") != run_id:
+                raise ValueError(f"{key}: row run_id differs from attempt")
+            check_accounting(row)
+            verification = image_verification(
+                attempt.get("capture") or {}, int(expected["k_containers"]),
+                str(attempt.get("expected_image_id") or ""), run_id,
+            )
+            for field, value in verification.items():
+                if row.get(field) != value or attempt.get(field) != value:
+                    raise ValueError(f"{run_id}: inconsistent image evidence: {field}")
+            if attempt.get("commit") != row.get("commit"):
+                raise ValueError(f"{run_id}: inconsistent commit evidence")
         if not retryable(attempt):
             retained[key] = attempt
+    return retained
+
+
+def csv_value(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def retained_rows(plan: dict[str, Any], retained: dict[str, dict]) -> list[dict[str, Any]]:
+    return [
+        retained[d["deployment_id"]]["row"]
+        for d in plan["schedule"]
+        if d["deployment_id"] in retained and retained[d["deployment_id"]].get("row")
+    ]
+
+
+def verify_evidence(
+    out: Path, plan: dict[str, Any], *, require_complete: bool = False,
+    frozen_image: str | None = None,
+) -> dict[str, dict]:
+    """Check consistency of the frozen plan, manifest, attempts and consolidated CSV."""
+    attempts = load_attempts(out)
+    retained = retained_runs(plan, attempts)
+    manifest_path = out / "container_concurrency_manifest.json"
+    manifest = read_json(manifest_path) if manifest_path.exists() else None
+    if manifest is None:
+        if attempts or require_complete:
+            raise ValueError("campaign manifest is missing")
+    else:
+        if manifest.get("plan_sha256") != plan["plan_sha256"]:
+            raise ValueError("manifest belongs to another plan")
+        expected_image = (manifest.get("image") or {}).get("id")
+        commit = (manifest.get("git") or {}).get("commit")
+        if not expected_image:
+            raise ValueError("manifest has no expected image")
+        if frozen_image is not None and expected_image != frozen_image:
+            raise ValueError("manifest image differs from the frozen campaign image")
+        if plan.get("expected_image_id") and plan["expected_image_id"] != expected_image:
+            raise ValueError("manifest image differs from the frozen plan image")
+        for attempt in attempts:
+            if attempt.get("expected_image_id") != expected_image:
+                raise ValueError(f"{attempt['run_id']}: expected image differs from manifest")
+            if attempt.get("commit") != commit:
+                raise ValueError(f"{attempt['run_id']}: commit differs from manifest")
+
+    rows = retained_rows(plan, retained)
+    csv_path = out / "container_concurrency_runs.csv"
+    if csv_path.exists():
+        with csv_path.open(newline="", encoding="utf-8") as fh:
+            actual = list(csv.DictReader(fh))
+        fields = ccb.RUN_FIELDS + EXTRA_FIELDS
+        expected_rows = [{field: csv_value(row.get(field)) for field in fields} for row in rows]
+        if actual != expected_rows:
+            raise ValueError("consolidated CSV differs from retained attempts")
+    elif rows or require_complete:
+        raise ValueError("consolidated CSV is missing")
+
+    if require_complete:
+        if len(retained) != len(plan["schedule"]) or len(rows) != len(plan["schedule"]):
+            raise ValueError("provisioning validation collection is incomplete")
+        if any(image_mismatch(a) for a in retained.values()):
+            raise ValueError("provisioning validation contains unresolved image mismatches")
+        if manifest is not None and manifest.get("status") == "completed":
+            ids = [retained[d["deployment_id"]]["run_id"] for d in plan["schedule"]]
+            if manifest.get("run_ids") != ids:
+                raise ValueError("manifest run identifiers differ from retained attempts")
     return retained
 
 
 def persist(out: Path, plan: dict[str, Any]) -> dict[str, dict]:
     attempts = load_attempts(out)
     retained = retained_runs(plan, attempts)
-    rows = []
+    rows = retained_rows(plan, retained)
     batches = []
-    for item in plan["schedule"]:
-        attempt = retained.get(item["deployment_id"])
-        if attempt and attempt.get("row"):
-            rows.append(attempt["row"])
     # Preserve raw latency data from every attempt, including retryable ones.
     for attempt in attempts:
         for batch in (attempt.get("capture") or {}).get("grant_batches", []):
@@ -444,13 +740,15 @@ def persist(out: Path, plan: dict[str, Any]) -> dict[str, dict]:
                 "deployment_id": attempt["deployment_id"],
                 "block_id": attempt["block_id"],
                 "k_containers": attempt["k_containers"],
+                "image_verification_status": attempt.get("image_verification_status"),
                 **batch,
             })
     write_csv(out / "container_concurrency_runs.csv", rows, ccb.RUN_FIELDS + EXTRA_FIELDS)
     write_csv(
         out / "grant_batches.csv", batches,
         ["run_id", "deployment_id", "block_id", "k_containers",
-         "worker_id", "batch_index", "items", "latency_ms"],
+         "image_verification_status", "worker_id", "batch_index", "items",
+         "latency_ms", "http_status"],
     )
     return retained
 
@@ -484,7 +782,13 @@ def cleanup_leftovers(out: Path) -> None:
 
 def classify(row: dict[str, Any], capture: dict[str, Any]) -> tuple[str, str | None]:
     failure = capture.get("failure_class")
-    if failure == "measured_system" or (number(row.get("devices_failed")) or 0) > 0:
+    if (
+        failure == "measured_system"
+        or capture.get("system_failure")
+        or truth(row.get("system_failure"))
+        or any(w.get("system_failure") for w in capture.get("workers", []))
+        or (number(row.get("devices_failed")) or 0) > 0
+    ):
         return "system_failed", "measured_system"
     if failure:
         return "incomplete", failure
@@ -515,10 +819,23 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
     if previous and not args.resume:
         raise ValueError("campaign already contains executions; use --resume")
     retained = retained_runs(plan, previous)
+    mismatches = {key: a for key, a in retained.items() if image_mismatch(a)}
+    recovery_reason = str(getattr(args, "recover_image_mismatch", None) or "").strip()
+    if mismatches and not (args.resume and recovery_reason):
+        raise ValueError(
+            "image mismatch requires explicit recovery after correcting the infrastructure: "
+            "--resume --recover-image-mismatch REASON"
+        )
+    if recovery_reason and not mismatches:
+        raise ValueError("image recovery requested but no unresolved image mismatch exists")
+    for key in mismatches:
+        del retained[key]
 
     image_id = inspect_image(args.image)
     if args.image_id and args.image_id != image_id:
         raise ValueError("Docker image differs from the frozen image")
+    if plan.get("expected_image_id") and plan["expected_image_id"] != image_id:
+        raise ValueError("Docker image differs from the frozen plan image")
     certs = ccb._resolve_certs(args.certs_dir)
     commit = git_snapshot(ROOT).get("commit")
     manifest_path = out / "container_concurrency_manifest.json"
@@ -530,6 +847,9 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
             raise ValueError("cannot resume with a different commit")
         if manifest.get("plan_sha256") != plan["plan_sha256"]:
             raise ValueError("manifest belongs to another plan")
+        for attempt in previous:
+            if attempt.get("expected_image_id") != image_id or attempt.get("commit") != commit:
+                raise ValueError("previous attempt differs from the manifest image or commit")
         if manifest.get("node") != platform.node() or manifest.get("platform") != platform.platform():
             raise ValueError("cannot resume in a different execution environment")
         fingerprint = sha256_file(certs / "ca.cert")
@@ -553,8 +873,10 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
                 },
                 "memory_semantics": MEMORY_LIMITATION,
                 "persistence_semantics": (
-                    "after measurement, each container is inspected using the application's "
-                    "database engine; synchronous is connection-specific"
+                    "inspected_equivalent_connection: after measurement, each container is "
+                    "inspected through an additional connection using the application's "
+                    "database engine; synchronous is connection-specific. "
+                    + PERSISTENCE_LIMITATION
                 ),
                 "invocations": [],
             },
@@ -570,6 +892,12 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
         invocation.update({"finished_utc": utc_now_iso(), "status": status})
         manifest["status"] = status
         manifest["retained_deployments"] = len(current)
+        manifest["image_mismatch_deployments"] = sum(
+            image_mismatch(a) for a in current.values()
+        )
+        manifest["image_unavailable_deployments"] = sum(
+            a.get("image_verification_status") == "unavailable" for a in current.values()
+        )
         manifest["attempt_count"] = len(load_attempts(out))
         manifest["run_ids"] = [
             current[d["deployment_id"]]["run_id"]
@@ -617,12 +945,21 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
             "plan_sha256": plan["plan_sha256"],
             "started_utc": utc_now_iso(),
             "commit": commit,
-            "image_id": image_id,
+            "expected_image_id": image_id,
+            "observed_image_ids": [None] * item["k_containers"],
+            "image_verification_status": "unavailable",
             "status": "running",
             # A process killed before finalization is an external interruption.
             "failure_class": "interrupted",
             "row": None,
         }
+        if key in mismatches:
+            record["recovery"] = {
+                "previous_run_id": mismatches[key]["run_id"],
+                "reason": recovery_reason,
+                "authorized_utc": utc_now_iso(),
+            }
+            del mismatches[key]
         save_json(path, record)
         capture: dict[str, Any] = {"run_id": run_id}
         interrupted = False
@@ -661,20 +998,92 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
                 "error": f"{type(exc).__name__}: {exc}"[:300],
             }
 
+        if "grant_batch_count" not in row and capture.get("workers"):
+            batches = [
+                b for w in capture["workers"] for b in w["grant_batches"]
+                if 200 <= b["http_status"] < 300
+            ]
+            row.update(ccb._grant_latency_fields(
+                [b["latency_ms"] for b in batches],
+                [b["items"] for b in batches],
+                [],
+            ))
+            capture["grant_batches"] = [
+                dict(b) for w in capture["workers"] for b in w["grant_batches"]
+            ]
+
         instances = capture.get("instances") or []
-        persistence, verified = persistence_status(instances, item["k_containers"])
-        actual_images = {i.get("image_id") for i in instances if i.get("image_id")}
-        if actual_images and actual_images != {image_id}:
-            record["image_mismatch"] = sorted(actual_images)
-        if row.get("exit_code") not in (0, 1):
-            # Counts are only partial when a worker or an earlier phase failed.
-            row["devices_ok_observed"] = row.get("devices_ok")
-            row["devices_failed_observed"] = row.get("devices_failed")
-            if capture.get("phase") in (None, "container_start", "readiness"):
-                row["devices_ok"] = None
-                row["devices_failed"] = None
-        ok = number(row.get("devices_ok"))
-        failed = number(row.get("devices_failed"))
+        k = item["k_containers"]
+        verification = image_verification(capture, k, image_id, run_id)
+        record.update(verification)
+        if verification["image_verification_status"] == "mismatch":
+            record["image_mismatch"] = sorted({
+                image for image in verification["observed_image_ids"]
+                if image and image != image_id
+            })
+
+        workers = capture.get("workers") or []
+        for i, inst in enumerate(instances):
+            created = capture.get("created_container_ids") or []
+            if (
+                inst.get("owner_run_id") != run_id
+                or (
+                    i != len(created)
+                    and (i >= len(created) or not created[i]
+                         or inst.get("container_id") != created[i])
+                )
+            ):
+                inst["identity_unavailable"] = True
+            p = inst.get("persistence") or {}
+            if i < len(workers):
+                worker = workers[i]
+                # The server may commit before the client receives a response;
+                # fewer stored records than acknowledged successes is inconsistent.
+                for stored, observed in (
+                    ("registrations", worker["registration_success"]),
+                    ("grants", worker["grant_success"]),
+                ):
+                    value = number(p.get(stored))
+                    if value is not None and value < observed:
+                        inst["persistence_deployment_mismatch"] = True
+
+        persistence, verified = persistence_status(instances, k)
+        evidence = persistence_evidence(instances, k)
+        accounting = capture.get("accounting")
+        if accounting is None:
+            if workers:
+                accounting = {
+                    name: sum(w[name] for w in workers) for name in ccb.OPERATION_FIELDS
+                }
+                counts = [ccb._worker_counts(w) for w in workers]
+                for name in ("devices_ok", "devices_failed", "devices_unaccounted"):
+                    accounting[name] = sum(c[name] for c in counts)
+            else:
+                # No worker evidence: every device remains unknown.
+                accounting = {
+                    **{name: 0 for name in ccb.OPERATION_FIELDS},
+                    "devices_ok": 0, "devices_failed": 0, "devices_unaccounted": 1500,
+                }
+        row.update(accounting)
+        row.update({
+            "load_complete": bool(capture.get("load_complete")),
+            "load_pattern": capture.get("load_pattern"),
+        })
+        check_accounting(row)
+        system_failure = (
+            capture.get("failure_class") == "measured_system"
+            or bool(capture.get("system_failure"))
+            or any(w.get("system_failure") for w in workers)
+            or row["devices_failed"] > 0
+        )
+        row["system_failure"] = system_failure
+        observed_images = verification["observed_image_ids"]
+        observed_image = (
+            observed_images[0]
+            if observed_images and observed_images[0]
+            and all(image == observed_images[0] for image in observed_images)
+            else None
+        )
         row.update({
             "campaign_id": CAMPAIGN,
             "phase": "independent_validation",
@@ -683,12 +1092,17 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
             "deployment_id": key,
             "devices_per_instance": item["devices_per_instance"],
             "population_sha256": item["population_sha256"],
-            "devices_unaccounted": (
-                int(1500 - ok - failed) if ok is not None and failed is not None else 1500
-            ),
             "persistence": persistence,
             "persistence_verified": verified,
-            "image_id": image_id,
+            "persistence_configuration": (
+                "compatible" if verified is True else
+                "incompatible" if verified is False else "unknown"
+            ),
+            "persistence_evidence": evidence,
+            "persistence_durability": "not_demonstrated",
+            "persistence_details": [instance_persistence(inst) for inst in instances],
+            "image_id": observed_image,
+            **verification,
             "commit": commit,
             "memory_sampling_limitation": MEMORY_LIMITATION,
         })
@@ -701,16 +1115,18 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
             "finished_utc": utc_now_iso(),
             "status": status,
             "failure_class": failure,
-            "system_failure": failure == "measured_system",
+            "system_failure": system_failure,
             "row": row,
             "capture": capture,
         })
         save_json(path, record)
         retained = persist(out, plan)
         print(f"{key} {status} {row.get('error') or ''}", flush=True)
+        if record.get("image_mismatch"):
+            return finish("image_mismatch", 130 if interrupted else 2)
         if interrupted:
             return finish("interrupted", 130)
-        if capture.get("cleanup_errors") or record.get("image_mismatch"):
+        if capture.get("cleanup_errors"):
             return finish("incomplete", 2)
         if failure in RETRYABLE:
             # Stop the current invocation; an explicit resume may retry this deployment.
@@ -721,8 +1137,11 @@ def execute(args: argparse.Namespace, out: Path, plan: dict[str, Any]) -> int:
             return finish("interrupted", 130)
 
     retained = persist(out, plan)
-    if len(retained) != len(plan["schedule"]):
+    if len(retained) != len(plan["schedule"]) or any(
+        image_mismatch(a) for a in retained.values()
+    ):
         return finish("incomplete", 2)
+    verify_evidence(out, plan, require_complete=True, frozen_image=image_id)
     return finish("completed", 0)
 
 
@@ -736,6 +1155,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--prepare-only", action="store_true")
     p.add_argument("--plan-only", action="store_true")
     p.add_argument("--resume", action="store_true")
+    p.add_argument(
+        "--recover-image-mismatch", metavar="REASON",
+        help="with --resume, rerun only deployments excluded for a proven image mismatch",
+    )
+    p.add_argument("--verify-complete", action="store_true",
+                   help="verify completed campaign evidence without running deployments")
     return p.parse_args(argv)
 
 
@@ -748,7 +1173,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     previous_handler = None
     try:
-        plan = build_plan(args.seed)
+        if args.verify_complete:
+            frozen = read_json(out / "plan.json")
+            body = {k: v for k, v in frozen.items() if k not in ("created_utc", "plan_sha256")}
+            if frozen.get("plan_sha256") != digest(body):
+                raise ValueError("frozen plan hash mismatch")
+            if frozen.get("base_seed") != args.seed:
+                raise ValueError("completed campaign used a different seed")
+            manifest = read_json(out / "container_concurrency_manifest.json")
+            if manifest.get("status") != "completed" or manifest.get("retained_deployments") != 60:
+                raise ValueError("provisioning validation collection is incomplete")
+            verify_evidence(out, frozen, require_complete=True, frozen_image=args.image_id)
+            return 0
+        plan = build_plan(args.seed, expected_image_id=args.image_id)
         if args.plan_only:
             print(json.dumps(plan, indent=2, ensure_ascii=False))
             return 0

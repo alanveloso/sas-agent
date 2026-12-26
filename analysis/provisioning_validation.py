@@ -14,10 +14,12 @@ for p in (ROOT, ROOT / "benchmarks/load"):
         sys.path.insert(0, str(p))
 
 from analysis.provisioning_selection import CONSTRAINTS, evaluate, load_rows  # noqa: E402
+import container_concurrency_bench as ccb  # noqa: E402
 from common import sha256_file  # noqa: E402
 from provisioning_validation import (  # noqa: E402
-    CALIBRATION, LIMITS, MEMORY_LIMITATION, digest, evaluate_run, load_attempts,
-    number, read_json, retained_runs, save_json, write_csv,
+    CALIBRATION, LIMITS, MEMORY_LIMITATION, PERSISTENCE_LIMITATION,
+    check_accounting, confirmed_image, digest, evaluate_run, image_mismatch,
+    load_attempts, number, read_json, save_json, truth, verify_evidence, write_csv,
 )
 
 CALIBRATION_K = (1, 2, 3, 5, 10, 15)
@@ -27,12 +29,28 @@ def summarize(
     phase: str, k: int, rows: list[dict[str, Any]], planned: int,
 ) -> dict[str, Any]:
     historical = phase == "calibration"
+    observed_count = len(rows)
+    excluded = [
+        r for r in rows
+        if not historical and r.get("image_verification_status") == "mismatch"
+    ]
+    unverified = [
+        r for r in rows
+        if not historical and not confirmed_image(r)
+        and r.get("image_verification_status") != "mismatch"
+    ]
+    # Unverified images cannot establish performance of the planned treatment.
+    if not historical:
+        rows = [r for r in rows if confirmed_image(r)]
     evaluations = [evaluate_run(r, historical=historical) for r in rows]
     result: dict[str, Any] = {
         "phase": phase,
         "k_containers": k,
         "planned_deployments": planned,
-        "observed_deployments": len(rows),
+        "observed_deployments": observed_count,
+        "analyzed_deployments": len(rows),
+        "excluded_image_mismatch": len(excluded),
+        "image_unavailable_deployments": len(unverified),
         "complete_deployments": sum(e["complete"] for e in evaluations),
     }
     for name, _ in CONSTRAINTS:
@@ -54,6 +72,7 @@ def summarize(
 
     if historical:
         result["persistence_verified"] = "unverified_historical"
+        result["persistence_evidence"] = {"declared": len(rows)}
     elif not rows:
         result["persistence_verified"] = "inconclusive"
     else:
@@ -62,6 +81,14 @@ def summarize(
             "fail" if "fail" in states else
             "pass" if all(s == "pass" for s in states) else "inconclusive"
         )
+
+    if not historical:
+        evidence_counts: dict[str, int] = {}
+        for r in rows + unverified:
+            evidence = r.get("persistence_evidence") or "unavailable"
+            evidence_counts[evidence] = evidence_counts.get(evidence, 0) + 1
+        result["persistence_evidence"] = evidence_counts
+    result["persistence_durability"] = "not_demonstrated"
 
     for name in [n for n, _ in CONSTRAINTS] + ["persistence", "functional"]:
         states = [e["constraints"][name] for e in evaluations]
@@ -74,12 +101,21 @@ def summarize(
         result[f"constraint_{name}"] = state
 
     violations = sum(e["overall"] == "fail" for e in evaluations)
-    inconclusive = sum(e["overall"] == "inconclusive" for e in evaluations)
+    inconclusive = sum(e["overall"] == "inconclusive" for e in evaluations) + len(unverified)
     satisfied = sum(e["overall"] == "pass" for e in evaluations)
+    if not historical:
+        for name in (*ccb.OPERATION_FIELDS, "devices_ok", "devices_failed",
+                     "devices_unaccounted"):
+            result[f"total_{name}"] = (
+                sum(int(float(r[name])) for r in rows) if rows else None
+            )
     result.update({
         "runs_with_violations": violations,
         "inconclusive_runs": inconclusive,
-        "functional_failures": sum(e["functional_failure"] for e in evaluations),
+        "functional_failures": (
+            sum(e["functional_failure"] for e in evaluations)
+            + sum(evaluate_run(r)["functional_failure"] for r in unverified)
+        ),
         "runs_satisfying_all": satisfied if not historical else None,
         "frequency_satisfying_all_observed": (
             satisfied / len(rows) if rows and not historical else None
@@ -118,9 +154,26 @@ def compare(
             if str(reference.get("device_seed")) != str(other.get("device_seed")):
                 reasons.append("different_seed")
             if not historical:
-                for field in ("population_sha256", "image_id", "commit"):
+                for field in ("population_sha256", "commit"):
                     if not reference.get(field) or reference.get(field) != other.get(field):
                         reasons.append(f"{field}_mismatch")
+                reference_image = confirmed_image(reference)
+                other_image = confirmed_image(other)
+                if not reference_image or not other_image or reference_image != other_image:
+                    reasons.append("image_id_mismatch_or_unverified")
+        if not historical:
+            for label, candidate in (("reference", reference), ("comparison", other)):
+                if candidate is not None:
+                    if not confirmed_image(candidate):
+                        reasons.append(
+                            f"{label}_image_{candidate.get('image_verification_status') or 'unavailable'}"
+                        )
+                    if not truth(candidate.get("load_complete")):
+                        reasons.append(f"{label}_load_incomplete")
+                    try:
+                        check_accounting(candidate)
+                    except ValueError:
+                        reasons.append(f"{label}_invalid_device_accounting")
         av = a["values"][name] if a else None
         bv = b["values"][name] if b else None
         if a is not None and (not a["complete"] or av is None):
@@ -136,6 +189,12 @@ def compare(
             "comparison_k": other_k,
             "reference_run_id": reference.get("run_id") if reference else None,
             "comparison_run_id": other.get("run_id") if other else None,
+            "reference_image_id": (
+                confirmed_image(reference) if reference and not historical else None
+            ),
+            "comparison_image_id": (
+                confirmed_image(other) if other and not historical else None
+            ),
             "reference_value": av,
             "comparison_value": bv,
             "eligible": eligible,
@@ -164,7 +223,7 @@ def analyze(campaign: Path) -> dict[str, Any]:
 
     calibration = load_rows([CALIBRATION], scenario="A")
     attempts = load_attempts(campaign)
-    retained = retained_runs(plan, attempts)
+    retained = verify_evidence(campaign, plan)
     validation = [
         retained[d["deployment_id"]]["row"]
         for d in plan["schedule"]
@@ -215,7 +274,13 @@ def analyze(campaign: Path) -> dict[str, Any]:
             table.append(summarize(phase, k, group, planned))
         for repeat in repeats:
             block = f"b{repeat:02d}"
-            present = [k for k in ks if (repeat, k) in index]
+            present = [
+                k for k in ks if (repeat, k) in index
+                and (
+                    phase == "calibration"
+                    or index[(repeat, k)].get("image_verification_status") != "mismatch"
+                )
+            ]
             blocks.append({
                 "phase": phase, "block_id": block,
                 "observed_k": present,
@@ -234,6 +299,15 @@ def analyze(campaign: Path) -> dict[str, Any]:
                         ),
                         "complete": e["complete"],
                         "overall": e["overall"],
+                        "image_verification_status": (
+                            "historical" if phase == "calibration"
+                            else row.get("image_verification_status")
+                        ),
+                        "persistence_evidence": (
+                            "declared" if phase == "calibration"
+                            else row.get("persistence_evidence") or "unavailable"
+                        ),
+                        "functional_failure": e["functional_failure"],
                         **{f"value_{n}": v for n, v in e["values"].items()},
                         **{f"margin_{n}": v for n, v in e["margins"].items()},
                         **{f"constraint_{n}": v for n, v in e["constraints"].items()},
@@ -249,7 +323,10 @@ def analyze(campaign: Path) -> dict[str, Any]:
         "independent_validation": [],
     }
     for k in plan["k_values"]:
-        group = [r for r in validation if int(r["k_containers"]) == k]
+        group = [
+            r for r in validation
+            if int(r["k_containers"]) == k and confirmed_image(r)
+        ]
         if group:
             verified = all(
                 evaluate_run(r)["constraints"]["persistence"] == "pass" for r in group
@@ -281,16 +358,30 @@ def analyze(campaign: Path) -> dict[str, Any]:
             "historical_persistence": (
                 "historical calibration did not record effective SQLite pragmas"
             ),
+            "persistence_durability": PERSISTENCE_LIMITATION,
+            "image": (
+                "paired comparisons use images observed in all containers of each deployment "
+                "and verified against the campaign manifest"
+            ),
         },
         "summary": table,
         "original_evaluation": original_evaluation,
         "deployments": details,
         "paired_comparisons": pairs,
         "blocks": blocks,
+        "collection_complete": (
+            len(retained) == len(plan["schedule"])
+            and not any(image_mismatch(a) for a in retained.values())
+        ),
         "attempts": [
             {
                 "run_id": a["run_id"], "deployment_id": a["deployment_id"],
                 "status": a.get("status"), "failure_class": a.get("failure_class"),
+                "system_failure": a.get("system_failure"),
+                "expected_image_id": a.get("expected_image_id"),
+                "observed_image_ids": a.get("observed_image_ids"),
+                "image_verification_status": a.get("image_verification_status"),
+                "recovery": a.get("recovery"),
             }
             for a in attempts
         ],

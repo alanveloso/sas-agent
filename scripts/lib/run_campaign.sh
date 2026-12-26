@@ -904,6 +904,7 @@ PY
     --image "$IMAGE_TAG"
     --certs-dir "$CERTS_DIR"
   )
+  args+=(--image-id "$(image_id)")
   if [[ "$DRY_RUN" == "1" ]]; then
     run_cmd provisioning_validation "$PY" benchmarks/load/provisioning_validation.py \
       "${args[@]}" --plan-only
@@ -914,17 +915,8 @@ PY
     require_files provisioning_validation "$out/plan.json" \
       "$out/container_concurrency_runs.csv" "$out/container_concurrency_manifest.json" \
       "$out/grant_batches.csv"
-    "$PY" - "$out" "$seed" <<'PY'
-import json, sys
-from pathlib import Path
-out = Path(sys.argv[1])
-plan = json.loads((out / "plan.json").read_text())
-manifest = json.loads((out / "container_concurrency_manifest.json").read_text())
-if plan["base_seed"] != int(sys.argv[2]):
-    raise SystemExit("ERROR: completed campaign used a different seed")
-if manifest.get("status") != "completed" or manifest.get("retained_deployments") != 60:
-    raise SystemExit("ERROR: completion marker does not match campaign evidence")
-PY
+    "$PY" benchmarks/load/provisioning_validation.py \
+      --out-dir "$out" --seed "$seed" --image-id "$(image_id)" --verify-complete
     log "provisioning_validation already done"
     return 0
   fi
@@ -945,10 +937,14 @@ PY
   elif [[ -d "$out/attempts" ]]; then
     die "provisioning_validation already has executions; use RESUME=1"
   fi
+  if [[ -n "${RECOVER_IMAGE_MISMATCH:-}" ]]; then
+    [[ "${RESUME:-0}" == "1" ]] || die "RECOVER_IMAGE_MISMATCH requires RESUME=1"
+    args+=(--recover-image-mismatch "$RECOVER_IMAGE_MISMATCH")
+  fi
 
   local ec=0
   run_cmd provisioning_validation "$PY" benchmarks/load/provisioning_validation.py \
-    "${args[@]}" --image-id "$(image_id)" || ec=$?
+    "${args[@]}" || ec=$?
   if [[ "$ec" -ne 0 ]]; then
     mkdir -p "$OUT_ROOT/meta"
     echo "FAIL provisioning_validation exit=$ec" >>"$OUT_ROOT/meta/failures.log"
@@ -957,13 +953,8 @@ PY
   require_files provisioning_validation "$out/plan.json" \
     "$out/container_concurrency_runs.csv" "$out/container_concurrency_manifest.json" \
     "$out/grant_batches.csv"
-  "$PY" - "$out/container_concurrency_manifest.json" <<'PY'
-import json, sys
-from pathlib import Path
-m = json.loads(Path(sys.argv[1]).read_text())
-if m.get("status") != "completed" or m.get("retained_deployments") != 60:
-    raise SystemExit("ERROR: provisioning_validation collection is incomplete")
-PY
+  "$PY" benchmarks/load/provisioning_validation.py \
+    --out-dir "$out" --seed "$seed" --image-id "$(image_id)" --verify-complete
   mark_done provisioning_validation
 }
 

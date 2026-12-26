@@ -321,6 +321,193 @@ def _device_identity(
     ]
 
 
+OPERATION_FIELDS = (
+    "registration_attempted", "registration_success", "registration_failed",
+    "grant_attempted", "grant_success", "grant_failed",
+)
+
+
+def _new_worker_progress(worker_id: int, device_count: int) -> dict[str, Any]:
+    return {
+        "worker_id": worker_id,
+        "devices": device_count,
+        "stage": "not_started",
+        "batch_index": None,
+        "registration": [None] * device_count,
+        "grant": [None] * device_count,
+        **{name: 0 for name in OPERATION_FIELDS},
+        "grant_batches": [],
+        "issues": [],
+        "error": "",
+        "system_failure": False,
+    }
+
+
+def _worker_counts(worker: dict[str, Any]) -> dict[str, int]:
+    ok = failed = unknown = 0
+    for registration, grant in zip(worker["registration"], worker["grant"]):
+        if registration == "failed" or grant == "failed":
+            failed += 1
+        elif registration == "success" and grant == "success":
+            ok += 1
+        else:
+            unknown += 1
+    return {"devices_ok": ok, "devices_failed": failed, "devices_unaccounted": unknown}
+
+
+def _validation_issue(worker: dict[str, Any], message: str, *, system: bool = True) -> None:
+    worker["issues"].append({
+        "worker_id": worker["worker_id"],
+        "stage": worker["stage"],
+        "batch_index": worker["batch_index"],
+        "message": message[:300],
+    })
+    if not worker["error"]:
+        worker["error"] = message[:300]
+    if system:
+        worker["system_failure"] = True
+
+
+def _record_validation_response(
+    worker: dict[str, Any], operation: str, start: int,
+    expected: list[str], payload: Any,
+) -> None:
+    """Map SAS responses to devices; ambiguous or missing responses remain unknown."""
+    items = payload.get(f"{operation}Response") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        _validation_issue(worker, f"{operation}: missing or malformed response array")
+        return
+
+    def parse(item: Any) -> tuple[str | None, str | None]:
+        if not isinstance(item, dict) or not isinstance(item.get("response"), dict):
+            return None, "malformed response item"
+        code = item["response"].get("responseCode")
+        if not isinstance(code, int) or isinstance(code, bool):
+            return None, "missing or malformed response code"
+        identifier = item.get("cbsdId")
+        if identifier is not None and not isinstance(identifier, str):
+            return None, "malformed cbsdId"
+        if code == 0:
+            if not identifier:
+                return None, "successful response without cbsdId"
+            if operation == "grant" and (
+                not isinstance(item.get("grantId"), str) or not item.get("grantId")
+            ):
+                return None, "successful grant without grantId"
+            return "success", None
+        return "failed", None
+
+    def record(index: int, state: str, item: dict[str, Any]) -> None:
+        worker[operation][start + index] = state
+        worker[f"{operation}_{state}"] += 1
+        if state == "failed" and not worker["error"]:
+            worker["error"] = f"{operation} rc={item['response']['responseCode']}"
+        if state == "failed":
+            worker["system_failure"] = True
+
+    if len(items) == len(expected):
+        for index, (item, identifier) in enumerate(zip(items, expected)):
+            state, problem = parse(item)
+            if problem:
+                _validation_issue(worker, f"{operation}: item {index}: {problem}")
+                continue
+            if item.get("cbsdId") is not None and item["cbsdId"] != identifier:
+                _validation_issue(
+                    worker, f"{operation}: item {index}: incompatible cbsdId {item['cbsdId']}"
+                )
+                continue
+            record(index, state, item)
+        return
+
+    kind = "missing" if len(items) < len(expected) else "additional"
+    _validation_issue(
+        worker,
+        f"{operation}: {kind} responses; expected {len(expected)}, received {len(items)}",
+    )
+    # Positional mapping is ambiguous when cardinality differs. Recover only
+    # responses that uniquely identify an expected device.
+    positions = {identifier: index for index, identifier in enumerate(expected)}
+    occurrences: dict[str, int] = {}
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("cbsdId"), str):
+            identifier = item["cbsdId"]
+            occurrences[identifier] = occurrences.get(identifier, 0) + 1
+    for item in items:
+        state, problem = parse(item)
+        identifier = item.get("cbsdId") if isinstance(item, dict) else None
+        if (
+            not problem and isinstance(identifier, str)
+            and identifier in positions and occurrences.get(identifier) == 1
+        ):
+            record(positions[identifier], state, item)
+        else:
+            _validation_issue(
+                worker, f"{operation}: unassignable response: {problem or identifier or 'no cbsdId'}"
+            )
+
+
+def _load_validation_container(
+    *, port: int, ctx: Any, worker_id: int, device_count: int,
+    slice_low: int, slice_high: int, seed: int, global_offset: int,
+    progress: dict[str, Any],
+) -> dict[str, Any]:
+    """Same requests and batches as the historical load, with per-device evidence."""
+    base = f"https://127.0.0.1:{port}"
+    channels = _channels(slice_low, slice_high)
+    fcc_id, user_id, fixtures = _device_identity(seed, worker_id, device_count, global_offset)
+    ids = [f"{f}/{s}" for f, s in fixtures]
+    try:
+        with httpx.Client(verify=ctx, timeout=60.0) as client:
+            progress.update(stage="setup", batch_index=None)
+            client.post(
+                f"{base}/admin/injectdata/user_id", json={"userId": user_id}
+            ).raise_for_status()
+            client.post(
+                f"{base}/admin/injectdata/fcc_id",
+                json={"fccId": fcc_id, "fccMaxEirp": 47},
+            ).raise_for_status()
+
+            for operation in ("registration", "grant"):
+                if operation == "registration":
+                    requests = [_reg_item(f, user_id, s) for f, s in fixtures]
+                else:
+                    requests = [
+                        _grant_item(cid, *channels[i % len(channels)])
+                        for i, cid in enumerate(ids)
+                    ]
+                for batch_index, chunk in enumerate(chunked(requests, BATCH_MAX)):
+                    start = batch_index * BATCH_MAX
+                    progress.update(stage=operation, batch_index=batch_index)
+                    progress[f"{operation}_attempted"] += len(chunk)
+                    if operation == "grant":
+                        t0 = time.perf_counter()
+                        resp = client.post(f"{base}/v1.2/grant", json={"grantRequest": chunk})
+                        batch_ms = (time.perf_counter() - t0) * 1000.0
+                        progress["grant_batches"].append({
+                            "worker_id": worker_id,
+                            "batch_index": batch_index,
+                            "items": len(chunk),
+                            "latency_ms": batch_ms,
+                            "http_status": resp.status_code,
+                        })
+                    else:
+                        resp = client.post(
+                            f"{base}/v1.2/registration",
+                            json={"registrationRequest": chunk},
+                        )
+                    resp.raise_for_status()
+                    _record_validation_response(
+                        progress, operation, start, ids[start:start + len(chunk)], resp.json()
+                    )
+            progress.update(stage="closing", batch_index=None)
+        progress.update(stage="completed", batch_index=None)
+    except BaseException as exc:
+        system = isinstance(exc, (httpx.HTTPError, json.JSONDecodeError))
+        _validation_issue(progress, f"{type(exc).__name__}: {exc}", system=system)
+        raise
+    return progress
+
+
 def _load_one_container(
     *,
     port: int,
@@ -331,7 +518,16 @@ def _load_one_container(
     slice_high: int,
     seed: int,
     global_offset: int | None = None,
+    progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if progress is not None:
+        if global_offset is None:
+            raise ValueError("validation progress requires a global device offset")
+        return _load_validation_container(
+            port=port, ctx=ctx, worker_id=worker_id, device_count=device_count,
+            slice_low=slice_low, slice_high=slice_high, seed=seed,
+            global_offset=global_offset, progress=progress,
+        )
     base = f"https://127.0.0.1:{port}"
     channels = _channels(slice_low, slice_high)
     fcc_id, user_id, fixtures = _device_identity(seed, worker_id, device_count, global_offset)
@@ -399,29 +595,85 @@ def _load_one_container(
 
 _PERSISTENCE_PROBE = r"""
 import json, os, sys
-expected = os.environ.get("SAS_DATABASE_PATH", "")
-if not expected or not os.path.isfile(expected):
-    raise SystemExit("database file does not exist; persistence not verified")
+from sqlalchemy.engine import make_url
+
+expected = sys.argv[1]
+seed, offset, count = (int(v) for v in sys.argv[2:5])
+configured = os.environ.get("SAS_DATABASE_PATH", "").strip()
+override = os.environ.get("DATABASE_URL", "").strip()
+result = {
+    "connection_origin": "post_measurement_additional_connection:database.engine",
+    "configuration_source": "DATABASE_URL" if override else (
+        "SAS_DATABASE_PATH" if configured else "application_default"
+    ),
+    "database_url_override": bool(override),
+    "configured_database_path": configured or None,
+}
+url = make_url(override if override else (
+    "sqlite:///" + (configured or "/app/sas-agent/sas_mvp.db")
+))
+configured_path = url.database if url.get_backend_name() == "sqlite" else None
+result["dialect"] = url.get_backend_name()
+
+def finish():
+    print(json.dumps(result))
+    raise SystemExit(0)
+
+# Avoid opening or creating a different database when configuration is incompatible.
+if (
+    configured != expected
+    or result["dialect"] != "sqlite"
+    or configured_path != expected
+    or (override and url.query)
+):
+    result.update({
+        "database_path": configured_path,
+        "file_exists": bool(configured_path and os.path.isfile(configured_path)),
+        "configuration_mismatch": True,
+        "connection_origin": "post_measurement_configuration_check",
+    })
+    finish()
+if not os.path.isfile(expected):
+    result.update({
+        "database_path": expected,
+        "file_exists": False,
+        "connection_origin": "post_measurement_configuration_check",
+    })
+    finish()
+
 sys.path.insert(0, "/app/sas-agent")
 import database
 from sqlalchemy import text
 with database.engine.connect() as c:
     files = [list(r) for r in c.execute(text("PRAGMA database_list"))]
-    result = {
+    path = files[0][2] if files else ""
+    registrations = [r[0] for r in c.execute(text("SELECT cbsd_id FROM cbsds"))]
+    grants = [r[0] for r in c.execute(text("SELECT cbsd_id FROM grants"))]
+    result.update({
         "dialect": database.engine.dialect.name,
         "database_list": files,
+        "database_path": path,
         "journal_mode": str(c.execute(text("PRAGMA journal_mode")).scalar()).lower(),
         "synchronous": int(c.execute(text("PRAGMA synchronous")).scalar()),
-        "registrations": int(c.execute(text("SELECT COUNT(*) FROM cbsds")).scalar()),
-        "grants": int(c.execute(text("SELECT COUNT(*) FROM grants")).scalar()),
-    }
-path = files[0][2] if files else ""
+        "registrations": len(registrations),
+        "grants": len(grants),
+    })
+expected_ids = {f"dock_k/sn_{seed}_{offset + i:05d}" for i in range(count)}
+registered = set(registrations)
+result["unexpected_registrations"] = len(registered - expected_ids)
+result["unexpected_grants"] = sum(1 for g in grants if g not in expected_ids or g not in registered)
 result["file_exists"] = bool(path and os.path.isfile(path))
-print(json.dumps(result))
+result["same_file"] = bool(
+    path and os.path.isfile(path) and os.path.samefile(path, expected)
+)
+finish()
 """
 
 
-def _capture_instance(name: str, database_path: str) -> dict[str, Any]:
+def _capture_instance(
+    name: str, database_path: str, *,
+    seed: int = 0, offset: int = 0, count: int = 0,
+) -> dict[str, Any]:
     """Read effective persistence after all primary measurements, before teardown."""
     result: dict[str, Any] = {"container": name, "expected_database_path": database_path}
     try:
@@ -434,6 +686,9 @@ def _capture_instance(name: str, database_path: str) -> dict[str, Any]:
         result.update({
             "container_id": info.get("Id"),
             "image_id": info.get("Image"),
+            "owner_run_id": ((info.get("Config") or {}).get("Labels") or {}).get(
+                "sas-provisioning-validation"
+            ),
             "mounts": [
                 {"type": m.get("Type"), "name": m.get("Name"),
                  "source": m.get("Source"), "destination": m.get("Destination")}
@@ -442,7 +697,8 @@ def _capture_instance(name: str, database_path: str) -> dict[str, Any]:
         })
         proc = subprocess.run(
             ["docker", "exec", "-w", "/app/sas-agent", name,
-             "python", "-c", _PERSISTENCE_PROBE],
+             "python", "-c", _PERSISTENCE_PROBE,
+             database_path, str(seed), str(offset), str(count)],
             capture_output=True, text=True, timeout=30,
         )
         if proc.returncode != 0:
@@ -497,7 +753,13 @@ def _run_scenario(
     names = [f"sas-ccon-k{k}-w{i}-r{repeat}" for i in range(k)]
     if capture is not None:
         names = [f"sas-ccon-{run_id}-k{k}-w{i}-r{repeat}" for i in range(k)]
-        capture.update({"run_id": run_id, "containers": names, "phase": "container_start"})
+        capture.update({
+            "run_id": run_id, "containers": names, "phase": "container_start",
+            "workers": [_new_worker_progress(i, counts[i]) for i in range(k)],
+            "created_container_ids": [],
+            "load_complete": False,
+            "load_pattern": "all devices registered and requested grants; original batch sizes",
+        })
     ports = [base_port + i for i in range(k)]
     temp_start = host_load_snapshot().get("temperature_max_c")
     error = ""
@@ -517,12 +779,45 @@ def _run_scenario(
     ram_after_load: float | None = None
     sampler = None
 
+    def collect_validation() -> None:
+        """Rebuild validation aggregates from worker evidence, including partial work."""
+        nonlocal devices_ok, devices_failed, error
+        if capture is None:
+            return
+        devices_ok = devices_failed = 0
+        grant_all.clear()
+        grant_batch_ms.clear()
+        grant_batch_items.clear()
+        batches = []
+        for worker in capture["workers"]:
+            totals = _worker_counts(worker)
+            devices_ok += totals["devices_ok"]
+            devices_failed += totals["devices_failed"]
+            for batch in worker["grant_batches"]:
+                batches.append(dict(batch))
+                if 200 <= batch["http_status"] < 300:
+                    grant_batch_ms.append(batch["latency_ms"])
+                    grant_batch_items.append(batch["items"])
+            # Legacy amortized fields are diagnostic only.
+            for index, state in enumerate(worker["grant"]):
+                if state == "success":
+                    batch_index = index // BATCH_MAX
+                    batch = next(
+                        (b for b in worker["grant_batches"] if b["batch_index"] == batch_index),
+                        None,
+                    )
+                    if batch is not None:
+                        grant_all.append(batch["latency_ms"] / max(1, batch["items"]))
+            if worker["error"] and not error:
+                error = worker["error"]
+        capture["grant_batches"] = batches
+
     t_scenario = time.perf_counter()
     try:
         t_create = time.perf_counter()
         for i in range(k):
             low, high = slices[i]
-            docker_run(
+            created = docker_run(
                 DockerRunSpec(
                     image=image,
                     name=names[i],
@@ -535,8 +830,11 @@ def _run_scenario(
                         {"sas-provisioning-validation": run_id}
                         if capture is not None else None
                     ),
+                    remove_existing=capture is None,
                 )
             )
+            if capture is not None:
+                capture["created_container_ids"].append(created)
         # Wait all ready
         if capture is not None:
             capture["phase"] = "readiness"
@@ -557,7 +855,10 @@ def _run_scenario(
                 futs = []
                 offset = 0
                 for i in range(k):
-                    extra = {"global_offset": offset} if capture is not None else {}
+                    extra = {
+                        "global_offset": offset,
+                        "progress": capture["workers"][i],
+                    } if capture is not None else {}
                     futs.append(pool.submit(
                         _load_one_container,
                         port=ports[i],
@@ -578,26 +879,22 @@ def _run_scenario(
                         if capture is None:
                             raise
                         load_errors.append(exc)
+                        worker = capture["workers"][worker_of[fut]]
                         capture.setdefault("load_errors", []).append({
                             "worker_id": worker_of[fut],
+                            "stage": worker["stage"],
+                            "batch_index": worker["batch_index"],
                             "type": type(exc).__name__,
                             "message": str(exc)[:300],
                         })
+                        continue
+                    if capture is not None:
                         continue
                     devices_ok += res["devices_ok"]
                     devices_failed += res["devices_failed"]
                     grant_all.extend(res["grant_latencies_ms"])
                     grant_batch_ms.extend(res["grant_batch_ms"])
                     grant_batch_items.extend(res["grant_batch_items"])
-                    if capture is not None:
-                        capture.setdefault("grant_batches", []).extend({
-                            "worker_id": worker_of[fut],
-                            "batch_index": j,
-                            "items": items,
-                            "latency_ms": latency,
-                        } for j, (latency, items) in enumerate(
-                            zip(res["grant_batch_ms"], res["grant_batch_items"])
-                        ))
                     if res["error"] and not error:
                         error = res["error"]
             if load_errors:
@@ -605,6 +902,8 @@ def _run_scenario(
                 # an incomplete load as a completed population time.
                 raise load_errors[0]
             load_wall = time.perf_counter() - t_load
+        if capture is not None:
+            collect_validation()
         if sampler.sweeps:
             ram_peak, cpu_peak = sampler.ram_peak_sum, sampler.cpu_peak_sum
         stats_sweeps = sampler.sweeps
@@ -620,6 +919,17 @@ def _run_scenario(
         if devices_failed:
             exit_code = 1
             if capture is not None:
+                capture["failure_class"] = "measured_system"
+        if capture is not None:
+            workers = capture["workers"]
+            capture["load_complete"] = all(
+                w["stage"] == "completed" and not w["issues"]
+                and all(state is not None for state in w["registration"])
+                and all(state is not None for state in w["grant"])
+                for w in workers
+            )
+            if any(w["system_failure"] for w in workers):
+                exit_code = 1
                 capture["failure_class"] = "measured_system"
     except KeyboardInterrupt:
         if capture is not None:
@@ -648,6 +958,9 @@ def _run_scenario(
                 category = "measured_system"
             else:
                 category = "harness"
+            if any(w["system_failure"] for w in capture["workers"]):
+                capture["subsequent_failure_class"] = category
+                category = "measured_system"
             capture["failure_class"] = category
             capture["exception_type"] = type(exc).__name__
         if scenario == "B":
@@ -657,12 +970,27 @@ def _run_scenario(
     finally:
         if capture is not None:
             try:
+                collect_validation()
+                if any(w["system_failure"] for w in capture["workers"]):
+                    capture["system_failure"] = True
+                capture["accounting"] = {
+                    name: sum(w[name] for w in capture["workers"])
+                    for name in OPERATION_FIELDS
+                }
+                capture["accounting"].update({
+                    "devices_ok": devices_ok,
+                    "devices_failed": devices_failed,
+                    "devices_unaccounted": total_devices - devices_ok - devices_failed,
+                })
                 if sampler is not None:
                     if sampler.sweeps:
                         ram_peak, cpu_peak = sampler.ram_peak_sum, sampler.cpu_peak_sum
                     stats_sweeps = sampler.sweeps
                 capture["instances"] = [
-                    _capture_instance(name, f"/data/sas_{run_id}_{i}.db")
+                    _capture_instance(
+                        name, f"/data/sas_{run_id}_{i}.db",
+                        seed=seed, offset=sum(counts[:i]), count=counts[i],
+                    )
                     for i, name in enumerate(names)
                 ]
             except Exception as exc:  # noqa: BLE001
