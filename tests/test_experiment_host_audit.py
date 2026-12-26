@@ -545,6 +545,9 @@ class HostAuditTests(unittest.TestCase):
         calls = {
             node.func.attr for node in ast.walk(tree)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            # platform.system() identifies the OS; os.system() executes commands.
+            and not (node.func.attr == "system" and isinstance(node.func.value, ast.Name)
+                     and node.func.value.id == "platform")
         }
         self.assertFalse(calls & {"unlink", "rmdir", "rmtree", "kill", "killpg",
                                   "terminate", "system", "write_text", "write_bytes"})
@@ -1144,6 +1147,7 @@ class HostAuditTests(unittest.TestCase):
 
         fake = SimpleNamespace(perf_counter=lambda: clock[0], sleep=sleep)
         with mock.patch.dict(sys.modules, {"time": fake}), \
+                mock.patch.object(common, "utc_now_iso", return_value="2026-01-01T00:00:00Z"), \
                 mock.patch.object(common, "host_load_snapshot", side_effect=lambda: next(snapshots)), \
                 mock.patch.object(common, "cpu_freq_snapshot", return_value={}), \
                 mock.patch.object(common, "thermal_throttling_hints", return_value={}), \

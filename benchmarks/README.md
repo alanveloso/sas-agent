@@ -29,6 +29,57 @@ Instrumentação de latência: `SAS_TIMING=1` (desligada por padrão na app).
 
 > Prefer `./scripts/evaluate.sh` for the laboratory evaluation workflow. `run_campaign.py` remains a low-level benchkit runner writing under `artifacts/raw/`.
 
+## Pipeline de avaliação experimental
+
+Fluxo independente de `all`. Para uma **nova** campanha autorizada, use a `main`
+sem mudanças rastreadas, Python 3.11 com as dependências do projeto e dos
+benchmarks, Docker local, imagem já construída e certificados de laboratório
+fora de `OUT_ROOT`. Não há instalação, build ou emissão automática de certificados
+de laboratório. Na raiz do repositório:
+
+```bash
+export PY="$PWD/.venv/bin/python" IMAGE_TAG=sas-agent:article
+export CERTS_DIR="$PWD/certs/harness" WAIT_FOR_STABILITY=1
+export OUT_ROOT="$PWD/evidence/runs/evaluation-$(date -u +%Y%m%dT%H%M%SZ)"
+./scripts/evaluate.sh pipeline plan
+./scripts/evaluate.sh pipeline run
+```
+
+`plan` não exige a `main` nem cria arquivos. Guarde o valor de `OUT_ROOT`.
+Em vez de `run`, é possível executar, na ordem, `pipeline prepare`,
+`pipeline tests`, `pipeline collect`, `pipeline analyze` e
+`pipeline validate` pelo mesmo ponto de entrada. Só `prepare` e `run`
+iniciam campanhas; aceitam uma auditoria prévia em `00_host_audit/`.
+
+- `prepare` audita o host, exige admissão e preflight, congela o protocolo e
+  prepara os quatro planos sem medições. O congelamento histórico compara
+  arquivos da imagem em contêineres efêmeros.
+- `tests` faz uma descoberta única, incluindo segurança. Reserve a porta 19991
+  e o nome `sas-http-sqlite-recovery-smoke`: a suíte usa Docker, reinício
+  forçado, TLS, PKI e SQLite temporários. Só a ausência documentada dos logs
+  locais WInnForum admite skip. Se falhar, examine `logs/` e `01_tests/` e
+  repita `tests` explicitamente antes da coleta.
+- `collect` exige testes aprovados e nova admissão térmica e de integridade por
+  estágio: BandProfile (10), provisionamento (60), revogação (30) e polling
+  (80). Use `WAIT_FOR_STABILITY=0` para admissão imediata. Não execute em
+  paralelo outros fluxos que usem os mesmos recursos.
+- `status` consulta o progresso sem travar a campanha. Após interrupção, use
+  `./scripts/evaluate.sh pipeline resume` com a mesma raiz, imagem,
+  certificados e commit. Não altere os planos nem apague tentativas. Apenas
+  após corrigir e revisar uma divergência de imagem no experimento de provisionamento, use
+  `pipeline resume --recover-image-mismatch 'justificativa sem segredos'`.
+- Se a coleta integrada terminou antes de uma interrupção na publicação do
+  apontador ou da validação, `pipeline resume` reexecuta somente o validador
+  oficial, desde que as evidências estejam completas e íntegras. Os artefatos
+  derivados anteriores ficam em `meta/recovery/`. Alterações após a certificação
+  ou ambiguidades entre tentativas exigem revisão manual.
+- `analyze` reutiliza análises verificadas. `analyze --partial` separa análises
+  de estágios completos de uma campanha parcial; `analyze --regenerate` cria
+  novas versões. A análise histórica lê `evidence/experiments/lifecycle/`.
+  `validate` exige as 180 observações retidas e as análises completas e grava
+  `manifest.json` e `checksums.sha256` em `meta/validation/<versão>/`.
+  A verificação dos hashes é relativa a `OUT_ROOT`. Não há publicação automática.
+
 ## Auditoria do computador experimental (P1-03)
 
 Estágios opcionais, fora de `all`. Funcionam também com o ambiente parcialmente

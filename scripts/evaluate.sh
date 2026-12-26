@@ -44,6 +44,7 @@ usage() {
 SAS Agent evaluation entrypoint
 
 Campaign stages (resume via STAGE_*_DONE under OUT_ROOT):
+  pipeline {plan|prepare|tests|collect|analyze|validate|status|resume|run}
   preflight freeze inventory
   unittest security_tests
   isolation cert_matrix boundary robustness winnforum
@@ -143,6 +144,13 @@ case "$CMD" in
   help|-h|--help) usage ;;
   stages)
     usage
+    ;;
+  pipeline)
+    if [[ "${1:-}" == plan || "${1:-}" == status ]] && ! command -v "$PY" >/dev/null 2>&1; then
+      PY=python3
+    fi
+    command -v "$PY" >/dev/null 2>&1 || die "configure PY for the experiment environment"
+    exec "$PY" -B "$REPO/scripts/lib/evaluation_pipeline.py" "$@"
     ;;
   host-preflight)
     [[ -x "$HOST_PREFLIGHT" ]] || die "missing $HOST_PREFLIGHT"
