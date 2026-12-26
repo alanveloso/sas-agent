@@ -32,8 +32,10 @@ import argparse
 import csv
 import math
 import os
+import json
 import random
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -303,6 +305,22 @@ def _ram_sum_mb(names: list[str]) -> float | None:
     return float(sum(ram for _c, ram in samples if ram is not None))
 
 
+def _device_identity(
+    seed: int, worker_id: int, device_count: int, global_offset: int | None = None,
+) -> tuple[str, str, list[tuple[str, str]]]:
+    """Historical identities depend on the worker; validation identities are global."""
+    if global_offset is None:
+        fcc_id = f"dock_k_w{worker_id}"
+        user_id = f"op_dock_w{worker_id}"
+        return fcc_id, user_id, [
+            (fcc_id, f"sn_{seed}_{worker_id}_{i:05d}") for i in range(device_count)
+        ]
+    fcc_id, user_id = "dock_k", "op_dock"
+    return fcc_id, user_id, [
+        (fcc_id, f"sn_{seed}_{global_offset + i:05d}") for i in range(device_count)
+    ]
+
+
 def _load_one_container(
     *,
     port: int,
@@ -312,11 +330,11 @@ def _load_one_container(
     slice_low: int,
     slice_high: int,
     seed: int,
+    global_offset: int | None = None,
 ) -> dict[str, Any]:
     base = f"https://127.0.0.1:{port}"
     channels = _channels(slice_low, slice_high)
-    fcc_id = f"dock_k_w{worker_id}"
-    user_id = f"op_dock_w{worker_id}"
+    fcc_id, user_id, fixtures = _device_identity(seed, worker_id, device_count, global_offset)
     grant_latencies: list[float] = []
     grant_batch_ms: list[float] = []
     grant_batch_items: list[int] = []
@@ -331,9 +349,6 @@ def _load_one_container(
             json={"fccId": fcc_id, "fccMaxEirp": 47},
         ).raise_for_status()
 
-        fixtures = [
-            (fcc_id, f"sn_{seed}_{worker_id}_{i:05d}") for i in range(device_count)
-        ]
         # Register in batches
         for chunk in chunked(
             [_reg_item(f, user_id, s) for f, s in fixtures], BATCH_MAX
@@ -382,6 +397,83 @@ def _load_one_container(
     }
 
 
+_PERSISTENCE_PROBE = r"""
+import json, os, sys
+expected = os.environ.get("SAS_DATABASE_PATH", "")
+if not expected or not os.path.isfile(expected):
+    raise SystemExit("database file does not exist; persistence not verified")
+sys.path.insert(0, "/app/sas-agent")
+import database
+from sqlalchemy import text
+with database.engine.connect() as c:
+    files = [list(r) for r in c.execute(text("PRAGMA database_list"))]
+    result = {
+        "dialect": database.engine.dialect.name,
+        "database_list": files,
+        "journal_mode": str(c.execute(text("PRAGMA journal_mode")).scalar()).lower(),
+        "synchronous": int(c.execute(text("PRAGMA synchronous")).scalar()),
+        "registrations": int(c.execute(text("SELECT COUNT(*) FROM cbsds")).scalar()),
+        "grants": int(c.execute(text("SELECT COUNT(*) FROM grants")).scalar()),
+    }
+path = files[0][2] if files else ""
+result["file_exists"] = bool(path and os.path.isfile(path))
+print(json.dumps(result))
+"""
+
+
+def _capture_instance(name: str, database_path: str) -> dict[str, Any]:
+    """Read effective persistence after all primary measurements, before teardown."""
+    result: dict[str, Any] = {"container": name, "expected_database_path": database_path}
+    try:
+        proc = subprocess.run(
+            ["docker", "inspect", name], capture_output=True, text=True, timeout=15,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or "container inspection failed")
+        info = json.loads(proc.stdout)[0]
+        result.update({
+            "container_id": info.get("Id"),
+            "image_id": info.get("Image"),
+            "mounts": [
+                {"type": m.get("Type"), "name": m.get("Name"),
+                 "source": m.get("Source"), "destination": m.get("Destination")}
+                for m in info.get("Mounts", [])
+            ],
+        })
+        proc = subprocess.run(
+            ["docker", "exec", "-w", "/app/sas-agent", name,
+             "python", "-c", _PERSISTENCE_PROBE],
+            capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip()[-300:] or "persistence inspection failed")
+        result["persistence"] = json.loads(proc.stdout)
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = f"{type(exc).__name__}: {exc}"[:300]
+    return result
+
+
+def _remove_owned_container(name: str, run_id: str, capture: dict[str, Any]) -> None:
+    try:
+        proc = subprocess.run(
+            ["docker", "inspect", "--format",
+             '{{index .Config.Labels "sas-provisioning-validation"}}', name],
+            capture_output=True, text=True, timeout=15,
+        )
+        if proc.returncode != 0:
+            return
+        if proc.stdout.strip() != run_id:
+            raise RuntimeError(f"refusing to remove unowned container {name}")
+        removed = subprocess.run(
+            ["docker", "rm", "-f", "-v", name],
+            capture_output=True, text=True, timeout=60,
+        )
+        if removed.returncode != 0:
+            raise RuntimeError(removed.stderr.strip())
+    except Exception as exc:  # noqa: BLE001
+        capture.setdefault("cleanup_errors", []).append(str(exc)[:300])
+
+
 def _run_scenario(
     *,
     scenario: str,
@@ -396,13 +488,17 @@ def _run_scenario(
     repeat: int,
     order_idx: int,
     devices_per_agent: int | None = None,
+    capture: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     slices = _partition_slices(k)
     counts = _agent_populations(k, total_devices, devices_per_agent)
     total_devices = sum(counts)
+    run_id = (capture or {}).get("run_id") or new_run_id()
     names = [f"sas-ccon-k{k}-w{i}-r{repeat}" for i in range(k)]
+    if capture is not None:
+        names = [f"sas-ccon-{run_id}-k{k}-w{i}-r{repeat}" for i in range(k)]
+        capture.update({"run_id": run_id, "containers": names, "phase": "container_start"})
     ports = [base_port + i for i in range(k)]
-    run_id = new_run_id()
     temp_start = host_load_snapshot().get("temperature_max_c")
     error = ""
     exit_code = 0
@@ -419,6 +515,7 @@ def _run_scenario(
     cpu_peak: float | None = None
     stats_sweeps = 0
     ram_after_load: float | None = None
+    sampler = None
 
     t_scenario = time.perf_counter()
     try:
@@ -434,9 +531,15 @@ def _run_scenario(
                     database_path=f"/data/sas_{run_id}_{i}.db",
                     band_low_hz=low,
                     band_high_hz=high,
+                    labels=(
+                        {"sas-provisioning-validation": run_id}
+                        if capture is not None else None
+                    ),
                 )
             )
         # Wait all ready
+        if capture is not None:
+            capture["phase"] = "readiness"
         for i, port in enumerate(ports):
             ok, _, err = wait_http_200(
                 f"https://127.0.0.1:{port}/ready", ctx, ready_timeout
@@ -445,11 +548,17 @@ def _run_scenario(
                 raise RuntimeError(f"container {names[i]} not ready: {err}")
         create_ready = time.perf_counter() - t_create
 
+        if capture is not None:
+            capture["phase"] = "load"
         with _DockerStatsSampler(names) as sampler:
             t_load = time.perf_counter()
+            load_errors: list[Exception] = []
             with ThreadPoolExecutor(max_workers=k) as pool:
-                futs = [
-                    pool.submit(
+                futs = []
+                offset = 0
+                for i in range(k):
+                    extra = {"global_offset": offset} if capture is not None else {}
+                    futs.append(pool.submit(
                         _load_one_container,
                         port=ports[i],
                         ctx=ctx,
@@ -458,18 +567,43 @@ def _run_scenario(
                         slice_low=slices[i][0],
                         slice_high=slices[i][1],
                         seed=seed,
-                    )
-                    for i in range(k)
-                ]
+                        **extra,
+                    ))
+                    offset += counts[i]
+                worker_of = {fut: i for i, fut in enumerate(futs)} if capture is not None else {}
                 for fut in as_completed(futs):
-                    res = fut.result()
+                    try:
+                        res = fut.result()
+                    except Exception as exc:
+                        if capture is None:
+                            raise
+                        load_errors.append(exc)
+                        capture.setdefault("load_errors", []).append({
+                            "worker_id": worker_of[fut],
+                            "type": type(exc).__name__,
+                            "message": str(exc)[:300],
+                        })
+                        continue
                     devices_ok += res["devices_ok"]
                     devices_failed += res["devices_failed"]
                     grant_all.extend(res["grant_latencies_ms"])
                     grant_batch_ms.extend(res["grant_batch_ms"])
                     grant_batch_items.extend(res["grant_batch_items"])
+                    if capture is not None:
+                        capture.setdefault("grant_batches", []).extend({
+                            "worker_id": worker_of[fut],
+                            "batch_index": j,
+                            "items": items,
+                            "latency_ms": latency,
+                        } for j, (latency, items) in enumerate(
+                            zip(res["grant_batch_ms"], res["grant_batch_items"])
+                        ))
                     if res["error"] and not error:
                         error = res["error"]
+            if load_errors:
+                # Preserve measurements from the other agents, but do not report
+                # an incomplete load as a completed population time.
+                raise load_errors[0]
             load_wall = time.perf_counter() - t_load
         if sampler.sweeps:
             ram_peak, cpu_peak = sampler.ram_peak_sum, sampler.cpu_peak_sum
@@ -479,21 +613,66 @@ def _run_scenario(
             scenario_wall = load_wall
         else:
             scenario_wall = time.perf_counter() - t_scenario
+        if capture is not None:
+            capture["phase"] = "memory"
         ram_after_load = _ram_sum_mb(names)
 
         if devices_failed:
             exit_code = 1
+            if capture is not None:
+                capture["failure_class"] = "measured_system"
+    except KeyboardInterrupt:
+        if capture is not None:
+            capture["failure_class"] = "interrupted"
+        raise
     except Exception as exc:  # noqa: BLE001
         exit_code = 2
         error = str(exc)[:300]
+        if capture is not None:
+            phase = capture.get("phase")
+            if phase == "container_start":
+                category = "preparation"
+            elif phase == "readiness":
+                category = "measured_system"
+            elif phase == "load" and (
+                isinstance(exc, (httpx.HTTPError, json.JSONDecodeError, KeyError))
+                or any(
+                    e["type"] in (
+                        "HTTPStatusError", "ConnectError", "ConnectTimeout",
+                        "ReadTimeout", "WriteTimeout", "PoolTimeout", "ReadError",
+                        "WriteError", "RemoteProtocolError", "JSONDecodeError", "KeyError",
+                    )
+                    for e in capture.get("load_errors", [])
+                )
+            ):
+                category = "measured_system"
+            else:
+                category = "harness"
+            capture["failure_class"] = category
+            capture["exception_type"] = type(exc).__name__
         if scenario == "B":
             scenario_wall = time.perf_counter() - t_scenario
         elif load_wall != load_wall:  # nan
             scenario_wall = time.perf_counter() - t_scenario
     finally:
+        if capture is not None:
+            try:
+                if sampler is not None:
+                    if sampler.sweeps:
+                        ram_peak, cpu_peak = sampler.ram_peak_sum, sampler.cpu_peak_sum
+                    stats_sweeps = sampler.sweeps
+                capture["instances"] = [
+                    _capture_instance(name, f"/data/sas_{run_id}_{i}.db")
+                    for i, name in enumerate(names)
+                ]
+            except Exception as exc:  # noqa: BLE001
+                capture["capture_error"] = f"{type(exc).__name__}: {exc}"[:300]
         t_td = time.perf_counter()
         for name in names:
-            docker_rm(name)
+            if capture is not None:
+                _remove_owned_container(name, run_id, capture)
+            else:
+                docker_rm(name)
         teardown = time.perf_counter() - t_td
 
     thr = (
