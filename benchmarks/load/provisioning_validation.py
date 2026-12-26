@@ -85,13 +85,7 @@ def write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None
         writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         for row in rows:
-            writer.writerow({
-                k: "" if row.get(k) is None else (
-                    json.dumps(row[k], ensure_ascii=False)
-                    if isinstance(row.get(k), (list, dict)) else row[k]
-                )
-                for k in fields
-            })
+            writer.writerow({k: csv_value(row.get(k)) for k in fields})
     os.replace(tmp, path)
 
 
@@ -727,12 +721,16 @@ def verify_evidence(
     return retained
 
 
-def persist(out: Path, plan: dict[str, Any]) -> dict[str, dict]:
-    attempts = load_attempts(out)
-    retained = retained_runs(plan, attempts)
-    rows = retained_rows(plan, retained)
+GRANT_BATCH_FIELDS = [
+    "run_id", "deployment_id", "block_id", "k_containers",
+    "image_verification_status", "worker_id", "batch_index", "items",
+    "latency_ms", "http_status",
+]
+
+
+def grant_batch_rows(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Serialize Grant batches from every attempt, including retryable ones."""
     batches = []
-    # Preserve raw latency data from every attempt, including retryable ones.
     for attempt in attempts:
         for batch in (attempt.get("capture") or {}).get("grant_batches", []):
             batches.append({
@@ -743,13 +741,17 @@ def persist(out: Path, plan: dict[str, Any]) -> dict[str, dict]:
                 "image_verification_status": attempt.get("image_verification_status"),
                 **batch,
             })
+    return batches
+
+
+def persist(out: Path, plan: dict[str, Any]) -> dict[str, dict]:
+    attempts = load_attempts(out)
+    retained = retained_runs(plan, attempts)
+    rows = retained_rows(plan, retained)
+    # Preserve raw latency data from every attempt, including retryable ones.
+    batches = grant_batch_rows(attempts)
     write_csv(out / "container_concurrency_runs.csv", rows, ccb.RUN_FIELDS + EXTRA_FIELDS)
-    write_csv(
-        out / "grant_batches.csv", batches,
-        ["run_id", "deployment_id", "block_id", "k_containers",
-         "image_verification_status", "worker_id", "batch_index", "items",
-         "latency_ms", "http_status"],
-    )
+    write_csv(out / "grant_batches.csv", batches, GRANT_BATCH_FIELDS)
     return retained
 
 
