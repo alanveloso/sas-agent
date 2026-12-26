@@ -78,7 +78,7 @@ Stages (run independently; resume via STAGE_*_DONE):
   process_concurrency container_concurrency container_per_agent
   sustained colocated recovery
   k5_validation k3_validation offline_selection
-  integrated_band_profile provisioning_validation (opt-in; excluded from all)
+  integrated_band_profile provisioning_validation persistent_mtls_revocation (opt-in; excluded from all)
   analyze validate checksums
   status dry-run all
 
@@ -264,7 +264,7 @@ stage_freeze() {
   for early in coldstart lifecycle tls persistence factorial \
                process_concurrency container_concurrency container_per_agent \
                sustained colocated recovery k5_validation k3_validation \
-               integrated_band_profile provisioning_validation; do
+               integrated_band_profile provisioning_validation persistent_mtls_revocation; do
     if stage_done "$early"; then
       die "cannot freeze after stage $early already DONE — freeze must precede definitive experiments"
     fi
@@ -290,6 +290,8 @@ files = [
   "benchmarks/load/factorial_provisioning_bench.py",
   "benchmarks/load/persistence_modes_bench.py",
   "benchmarks/load/tls_mtls_overhead_bench.py",
+  "benchmarks/load/persistent_mtls_revocation_bench.py",
+  "benchmarks/load/cert_matrix_bench.py","tests/test_tls_persistent_revocation.py",
   "analysis/provisioning_selection.py","analysis/uncertainty_report.py",
   "scripts/evaluate.sh","scripts/lib/run_campaign.sh","scripts/lib/preflight_host.sh",
 ]
@@ -958,6 +960,93 @@ PY
   mark_done provisioning_validation
 }
 
+stage_persistent_mtls_revocation() {
+  refuse_published_tree
+  require_freeze
+  if [[ $# -gt 0 ]]; then
+    die "configure persistent_mtls_revocation with PERSISTENT_MTLS_REPETITIONS, PERSISTENT_MTLS_SCENARIOS and PERSISTENT_MTLS_PAL_WAIT_SEC"
+  fi
+  [[ "$SMOKE" == "0" ]] || die "set PERSISTENT_MTLS_REPETITIONS to change the number of repetitions"
+  local out="$OUT_ROOT/16_persistent_mtls_revocation"
+  local repetitions="${PERSISTENT_MTLS_REPETITIONS:-10}"
+  local scenarios="${PERSISTENT_MTLS_SCENARIOS:-A,B,C}"
+  local pal_wait="${PERSISTENT_MTLS_PAL_WAIT_SEC:-10}"
+  [[ "$(realpath -m "$out")" == "$OUT_ROOT/16_persistent_mtls_revocation" ]] \
+    || die "persistent_mtls_revocation output must not be a symbolic link"
+  [[ "$repetitions" =~ ^[1-9][0-9]*$ ]] || die "invalid PERSISTENT_MTLS_REPETITIONS: $repetitions"
+  [[ "$scenarios" =~ ^[ABC](,[ABC])*$ ]] || die "invalid PERSISTENT_MTLS_SCENARIOS: $scenarios"
+  [[ "$pal_wait" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "invalid PERSISTENT_MTLS_PAL_WAIT_SEC: $pal_wait"
+
+  "$PY" - "$OUT_ROOT/meta/protocol_frozen.json" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+frozen = json.loads(Path(sys.argv[1]).read_text())
+hashes = frozen.get("script_sha256", {})
+for name in (
+    "benchmarks/load/persistent_mtls_revocation_bench.py",
+    "benchmarks/load/common.py",
+    "benchmarks/load/cert_matrix_bench.py",
+    "benchmarks/load/tls_mtls_overhead_bench.py",
+    "benchmarks/load/provisioning_validation.py",
+    "tests/test_tls_persistent_revocation.py",
+):
+    if hashes.get(name) != hashlib.sha256(Path(name).read_bytes()).hexdigest():
+        raise SystemExit(f"ERROR: frozen campaign does not match {name}")
+PY
+
+  local selected=()
+  IFS=',' read -r -a selected <<< "$scenarios"
+  local args=(
+    --out-dir "$out"
+    --image "$IMAGE_TAG"
+    --image-id "$(image_id)"
+    --repetitions "$repetitions"
+    --pal-wait-sec "$pal_wait"
+    --scenarios "${selected[@]}"
+  )
+  if [[ "$DRY_RUN" == "1" ]]; then
+    run_cmd persistent_mtls_revocation "$PY" benchmarks/load/persistent_mtls_revocation_bench.py \
+      "${args[@]}" --plan-only
+    return 0
+  fi
+  if stage_done persistent_mtls_revocation; then
+    require_files persistent_mtls_revocation "$out/plan.json" "$out/summary.csv" "$out/manifest.json"
+    "$PY" benchmarks/load/persistent_mtls_revocation_bench.py "${args[@]}" --verify-complete
+    log "persistent_mtls_revocation already done"
+    return 0
+  fi
+  if [[ "${PREPARE_ONLY:-0}" == "1" ]]; then
+    run_cmd persistent_mtls_revocation "$PY" benchmarks/load/persistent_mtls_revocation_bench.py \
+      "${args[@]}" --prepare-only
+    record_attempt persistent_mtls_revocation "prepared_only" "repetitions=$repetitions scenarios=$scenarios"
+    return 0
+  fi
+  if ! git diff --quiet HEAD --; then
+    die "persistent_mtls_revocation requires committed tracked files"
+  fi
+  if [[ "${RESUME:-0}" == "1" ]]; then
+    [[ -f "$out/plan.json" ]] || die "cannot resume without a frozen plan: $out/plan.json"
+    args+=(--resume)
+  elif [[ -d "$out/attempts" ]]; then
+    die "persistent_mtls_revocation already has executions; use RESUME=1"
+  fi
+
+  local ec=0
+  run_cmd persistent_mtls_revocation "$PY" benchmarks/load/persistent_mtls_revocation_bench.py \
+    "${args[@]}" || ec=$?
+  if [[ "$ec" -ne 0 ]]; then
+    mkdir -p "$OUT_ROOT/meta"
+    echo "FAIL persistent_mtls_revocation exit=$ec" >>"$OUT_ROOT/meta/failures.log"
+    return "$ec"
+  fi
+  require_files persistent_mtls_revocation "$out/plan.json" "$out/summary.csv" "$out/manifest.json"
+  "$PY" benchmarks/load/persistent_mtls_revocation_bench.py \
+    --out-dir "$out" --image "$IMAGE_TAG" --image-id "$(image_id)" \
+    --repetitions "$repetitions" --pal-wait-sec "$pal_wait" \
+    --scenarios "${selected[@]}" --verify-complete
+  mark_done persistent_mtls_revocation
+}
+
 stage_offline_selection() {
   require_freeze
   stage_done offline_selection && return 0
@@ -1122,7 +1211,7 @@ stage_status() {
            boundary robustness winnforum coldstart lifecycle tls persistence factorial \
            process_concurrency container_concurrency container_per_agent \
            sustained colocated recovery k5_validation k3_validation offline_selection \
-           integrated_band_profile provisioning_validation analyze checksums; do
+           integrated_band_profile provisioning_validation persistent_mtls_revocation analyze checksums; do
     if stage_done "$s"; then echo "DONE $s"; else echo "TODO $s"; fi
   done
 }
@@ -1195,6 +1284,7 @@ case "$STAGE" in
   offline_selection) stage_offline_selection ;;
   integrated_band_profile) stage_integrated_band_profile "$@" ;;
   provisioning_validation) stage_provisioning_validation "$@" ;;
+  persistent_mtls_revocation) stage_persistent_mtls_revocation "$@" ;;
   analyze|validate) stage_analyze ;;
   checksums) stage_checksums ;;
   status) stage_status ;;
