@@ -1,4 +1,4 @@
-"""Common result schema and campaign I/O for article-facing benchmarks.
+"""Common result schema and campaign I/O for performance benchmarks.
 
 Host/environment detail lives in the campaign manifest. Per-row fields stay
 minimal and stable so analysis scripts do not chase renaming.
@@ -23,7 +23,7 @@ COMMON_ROW_FIELDS: Final[tuple[str, ...]] = (
 
 # Units convention: *_ms, *_s, *_bytes, *_count, *_percent
 
-ARTICLE_EXPERIMENTS: Final[tuple[str, ...]] = (
+CORE_BENCHMARK_EXPERIMENTS: Final[tuple[str, ...]] = (
     "lifecycle_decomposition",
     "mtls_correctness_overhead",
     "persistence_decomposition",

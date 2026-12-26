@@ -306,7 +306,7 @@ def analyze(campaign: str) -> Path:
         f"ciclos 24–33 mediana {_fmt(regime['late_lifecycle_median_ms'])} ms "
         "(alinhada aos demais perfis).",
         "",
-        "## Implicação para o artigo",
+        "## Implicação para a interpretação dos resultados",
         "",
         "Não afirmar que a largura de 20 MHz causa o aumento. Tratar o outlier "
         "como variação ambiental localizada durante a janela daquele container, "

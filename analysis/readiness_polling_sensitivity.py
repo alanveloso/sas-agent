@@ -1,4 +1,4 @@
-"""Offline P1-02 summaries: independent starts and within-profile paired contrasts."""
+"""Offline readiness polling sensitivity summaries: independent starts and within-profile paired contrasts."""
 
 from __future__ import annotations
 

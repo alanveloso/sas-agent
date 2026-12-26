@@ -880,7 +880,7 @@ class EvidenceTests(HarnessTestCase):
         self.assertIn("integrated_band_profile", entry)
 
 
-class ReviewCorrectionTests(HarnessTestCase):
+class MeasurementCorrectionTests(HarnessTestCase):
     def execute_with(self, exc: BaseException) -> tuple[bench.IntegratedRun, dict]:
         run = self.make_run()
         with patch.object(run.docker, "create_network", return_value="network"), \
@@ -1194,7 +1194,7 @@ class ReviewCorrectionTests(HarnessTestCase):
         self.assertEqual(reliability["joint"], 1)
 
 
-class ReviewReplacementTests(ReplacementTests):
+class RunReplacementTests(ReplacementTests):
     def test_recovery_precedes_post_validation(self) -> None:
         run, _ = self._intervene("selective")
         c = run.intervention["per_agent"]["C"]
@@ -1509,12 +1509,12 @@ class UnobservedAvailabilityTests(HarnessTestCase):
         self.assertFalse(report["sas"]["sufficient_observations"])
         self.assertEqual(report["sas"]["valid_observations"], 1)
 
-        runs = ReviewCorrectionTests.pair(self)
+        runs = MeasurementCorrectionTests.pair(self)
         for run in runs:
             logical = run["intervention"]["logical_agents"]["A"]
             logical["temporal_coverage_fraction"] = report["sas"]["temporal_coverage_fraction"]
             logical["observation_status"] = "insufficient_data"
-        row = ReviewCorrectionTests.metric(
+        row = MeasurementCorrectionTests.metric(
             evidence.compare_runs(runs), "A.temporal_coverage_fraction"
         )
         self.assertFalse(row["eligible"])

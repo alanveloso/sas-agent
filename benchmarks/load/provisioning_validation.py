@@ -1151,7 +1151,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    p.add_argument("--image", default="sas-agent:article")
+    p.add_argument("--image", default="sas-agent:evaluation")
     p.add_argument("--image-id")
     p.add_argument("--certs-dir", type=Path)
     p.add_argument("--prepare-only", action="store_true")

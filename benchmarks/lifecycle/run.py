@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lifecycle latency decomposition (article experiment A).
+"""Lifecycle latency decomposition benchmark.
 
 Thin wrapper → ``benchmarks/load/lifecycle_decomp_bench.py``.
 Writes under ``artifacts/raw/<campaign_id>/lifecycle_decomposition/``.
@@ -24,7 +24,7 @@ def main() -> int:
     p.add_argument("--smoke", action="store_true")
     p.add_argument("extra", nargs=argparse.REMAINDER, help="Args after -- forwarded to bench")
     args = p.parse_args()
-    campaign = args.campaign_id or new_campaign_id("article")
+    campaign = args.campaign_id or new_campaign_id("lifecycle")
     out = campaign_raw_dir(campaign, "lifecycle_decomposition")
     cmd = [sys.executable, str(LOAD / "lifecycle_decomp_bench.py"), "--out-dir", str(out)]
     if args.smoke:

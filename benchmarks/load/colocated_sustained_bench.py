@@ -9,7 +9,7 @@ Comparative design (client count and offered load held constant)
   N_clients; client *i* targets agent *i* with an independent SQLite file.
   Max in-flight ≈ N_clients.
 
-Default article comparison: N_clients=5, devices_per_client=300 (1500 total),
+Default colocated comparison: N_clients=5, devices_per_client=300 (1500 total),
 identical BandProfile on every agent, identical schedule parameters and
 paired seeds. Co-location ≠ multi-host deployment.
 
@@ -758,7 +758,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--sustained-sec", type=float, required=True)
     p.add_argument("--heartbeat-interval-sec", type=float, default=None)
     # Defaults match lifecycle_decomp sustained: continuous Registration+Grant /
-    # Relinquish mix during the window (Reviewer 1 continuous workload).
+    # Relinquish mix during the window (continuous workload).
     # Pass 0 or a negative value via explicit override only if disabling; use
     # None only when the CLI flag is omitted historically — now defaulted on.
     p.add_argument(
@@ -780,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
         default="respect_transmit_expire",
     )
     p.add_argument("--heartbeat-safety-margin-sec", type=float, default=1.0)
-    p.add_argument("--image", default="sas-agent:article")
+    p.add_argument("--image", default="sas-agent:evaluation")
     p.add_argument("--certs-dir", type=Path, default=None)
     p.add_argument("--base-port", type=int, default=19600)
     p.add_argument("--ready-timeout", type=float, default=90.0)

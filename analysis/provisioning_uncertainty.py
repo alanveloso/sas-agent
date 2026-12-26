@@ -1,4 +1,4 @@
-"""Offline uncertainty estimates for P0-02 and predefined calibration sensitivities."""
+"""Offline uncertainty estimates for provisioning validation and predefined calibration sensitivities."""
 
 from __future__ import annotations
 
@@ -265,7 +265,7 @@ def verify_grant_evidence(campaign: Path, plan: Row, *, completed: bool) -> list
 
 def grant_audit(runs: list[Row], batches: list[Row] | None, plan: Row,
                 complete_ids: set[str]) -> list[Row]:
-    """Only the P0-02 consolidated runs are retained; raw CSV includes retries."""
+    """Only the provisioning validation consolidated runs are retained; raw CSV includes retries."""
     schedule = {d["deployment_id"]: d for d in plan["schedule"]}
     batch_max = plan["load"]["grant_batch_max"]
     by_id = defaultdict(list)
@@ -550,7 +550,7 @@ def coldstart(rows: list[Row], manifest: Row, settings: Settings) -> list[Row]:
 
 
 def check_design(plan: Row) -> None:
-    """Scope checks beyond P0-02's hash, provenance and accounting validation."""
+    """Scope checks beyond provisioning validation's hash, provenance and accounting validation."""
     slots = {(repeat, k) for repeat in range(1, 21) for k in pv.K_VALUES}
     if (plan["phase"] != PHASE or plan["scenario"] != "A" or plan["total_devices"] != 1500
             or plan["k_values"] != list(pv.K_VALUES) or plan["repeats"] != 20
@@ -569,7 +569,7 @@ def check_design(plan: Row) -> None:
                 or item["device_seed"] != block_seeds.setdefault(block, item["device_seed"])
                 or item["devices_per_instance"] != pv.ccb._partition_devices(plan["total_devices"], k)
                 or item["population_sha256"] != plan["population_sha256_by_block"][str(repeat)]):
-            raise ValueError("unexpected block or deployment in P0-02 schedule")
+            raise ValueError("unexpected block or deployment in provisioning validation schedule")
         slots.remove((repeat, k))
     if len(set(block_seeds.values())) != plan["repeats"]:
         raise ValueError("device seeds reused across independent blocks")
@@ -596,7 +596,7 @@ def analyze(campaign: Path, settings: Settings = Settings()) -> Row:
     if (hashes[f"historical/{pv.SELECTION.name}"] != calibration["selection_sha256"]
             or hashes["historical/container_concurrency_manifest.json"] != calibration["manifest_sha256"]):
         raise ValueError("frozen calibration provenance differs")
-    # P0-02 verifies the plan, frozen limits, calibration hash, attempts, images,
+    # Provisioning validation verifies the plan, frozen limits, calibration hash, attempts, images,
     # accounting, seed separation and consolidated CSV, including partial campaigns.
     data = validation.analyze(campaign)
     manifest_path = campaign / "container_concurrency_manifest.json"
@@ -653,7 +653,7 @@ def analyze(campaign: Path, settings: Settings = Settings()) -> Row:
             "bootstrap": "Median percentile interval; sample n units with replacement, equal tails. "
                          "Local random.Random('seed:stream'); n<2: no interval; constant sample: point interval.",
             "quantiles": "Quartiles and bootstrap endpoints: linear interpolation at (n-1)p, type 7.",
-            "paired": "P0-02 eligible blocks; resample whole within-block contrasts using identical draws "
+            "paired": "Provisioning validation eligible blocks; resample whole within-block contrasts using identical draws "
                       "for both medians when defined. Relative effect is a fraction, not a ratio of medians.",
             "grant": "Median of deployment p95s of HTTP 2xx Grant batches. Nearest rank ceil(0.95*n), "
                      "rank 15 of 15 is the maximum. Raw check rounds to four decimals. "
@@ -663,7 +663,7 @@ def analyze(campaign: Path, settings: Settings = Settings()) -> Row:
                      "using the collector's CSV serialization.",
             "compliance": "Two-sided Wilson for successes/conclusive only, assuming independent deployments "
                           "within K. Quantitative metrics require complete comparable runs. Simultaneous "
-                          "and functional failures follow P0-02. Coverage = conclusive/planned.",
+                          "and functional failures follow the provisioning validation criteria. Coverage = conclusive/planned.",
             "unknown": "Missing, excluded and inconclusive slots are unknown. Descriptive bounds count "
                        "none or all of them as successes over planned n; these are not confidence intervals.",
             "sensitivity": "Smallest measured K satisfying every calibration repeat. Only population budget "

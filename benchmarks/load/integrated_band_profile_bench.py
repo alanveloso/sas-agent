@@ -2246,7 +2246,7 @@ class IntegratedRun:
             instance=c_new, attribution="band_profile",
         )
 
-        # Additional observations are separate and do not retroactively prove
+        # Post-replacement observations are separate and do not retroactively prove
         # continuity during the operational replacement window.
         operational_end = self.intervention["operational_end"]
         extension_end = time.perf_counter() + self.config["observation_timeout_sec"]
@@ -2271,7 +2271,7 @@ class IntegratedRun:
             if enough:
                 break
             self.stop_event.wait(0.1)
-        self.intervention["supplemental_observation_end"] = stamp()
+        self.intervention["post_replacement_observation_end"] = stamp()
         self.rec.event(
             "intervention_end",
             total_procedure_duration_s=self.intervention.get("total_procedure_duration_s"),

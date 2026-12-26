@@ -585,7 +585,7 @@ METRIC_DEFINITIONS = {
     ),
     "total_procedure_duration_s": (
         "intervention start until all replacements and post-replacement validation finish, "
-        "excluding subsequent state snapshots and supplemental observations"
+        "excluding subsequent state snapshots and post-replacement observations"
     ),
     "parallel_aggregation": (
         "recovery uses the latest instance recovery timestamp minus the common intervention start; "

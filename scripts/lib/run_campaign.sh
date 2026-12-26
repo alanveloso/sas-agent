@@ -19,7 +19,7 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 log() { echo "[$(date -u +%H:%M:%SZ)] $*"; }
 
 PY="${PY:-$REPO/.venv/bin/python}"
-IMAGE_TAG="${IMAGE_TAG:-sas-agent:article}"
+IMAGE_TAG="${IMAGE_TAG:-sas-agent:evaluation}"
 HOST_COMMIT="${HOST_COMMIT:-$(git rev-parse HEAD)}"
 SEED="${SEED:-42}"
 SMOKE="${SMOKE:-0}"
@@ -60,7 +60,7 @@ HARNESS_CERTS_DIR="${HARNESS_CERTS_DIR:-$CERTS_DIR}"
 CERTS_DIR="$(cd "$REPO" && realpath -m "$CERTS_DIR")"
 HARNESS_CERTS_DIR="$(cd "$REPO" && realpath -m "$HARNESS_CERTS_DIR")"
 
-# Complementary / selection (limits frozen; do not retune after observing results)
+# Provisioning validation / selection (limits frozen; do not retune after observing results)
 # Env overrides allowed for campaign wiring; P4 numeric limits stay illustrative-frozen.
 K5_SEED="${K5_SEED:-84242}"
 K5_REPEATS="${K5_REPEATS:-5}"

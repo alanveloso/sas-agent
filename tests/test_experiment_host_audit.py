@@ -1,4 +1,4 @@
-"""Synthetic tests for P1-03; no real host inventory or external commands."""
+"""Synthetic tests for host auditing; no real host inventory or external commands."""
 
 from __future__ import annotations
 
@@ -87,8 +87,9 @@ class HostAuditTests(unittest.TestCase):
 
     def write_history(self):
         for campaign in audit.CAMPAIGNS:
-            base = self.repo / audit.HISTORICAL / "meta/campaigns" / campaign
-            commit = COMMIT if campaign == "full_integral" else OTHER_COMMIT
+            base = (self.repo / audit.HISTORICAL / "meta/campaigns"
+                    / audit.history_compat.PUBLISHED_CAMPAIGN_DIRS[campaign])
+            commit = COMMIT if campaign == "historical_baseline_20261112" else OTHER_COMMIT
             self.write(base / "protocol_frozen.json", {
                 "host_commit": commit, "image_id": IMAGE,
                 "thermal_gate": {"tctl_c_max": 65.0, "load1_max": 1.0,
@@ -102,7 +103,7 @@ class HostAuditTests(unittest.TestCase):
                 "cpu_freq": {"governor": "powersave"},
                 "ac_power": True, "loadavg_1m": 0.92,
             })
-            self.write(base / "preflight_article.txt",
+            self.write(base / audit.history_compat.HISTORICAL_PREFLIGHT_FILE,
                        "Host:       synthetic-ThinkPad-P14s-Gen-5-AMD\n"
                        "  [OK]   CPU governor: powersave\n"
                        "  [OK]   Turbo/boost state: cpufreq_boost=1\n"
@@ -141,14 +142,14 @@ class HostAuditTests(unittest.TestCase):
                 "locality": {"status": "local",
                              "evidence_level": "transport_and_daemon_metadata",
                              "transport": "unix", "reasons": []},
-                "image_tag": "sas-agent:article", "image_status": "present",
+                "image_tag": "sas-agent:evaluation", "image_status": "present",
                 "image_id": IMAGE, "containers": [], "storage": {"free_gib": 100.0},
             },
             "git": {
                 "available": True, "commit": COMMIT, "branch": "main",
                 "staged": [], "unstaged": [], "tracked_changes": [],
                 "untracked_count": 0, "other_untracked_count": 0,
-                "known_complementary_untracked": [], "production_sha256": {},
+                "known_historical_archives_untracked": [], "production_sha256": {},
             },
             "interference": self.sample(),
             "certificates": {"required_files_present": {"ca.cert": True}},
@@ -176,7 +177,7 @@ class HostAuditTests(unittest.TestCase):
     def check(self, name):
         return next(c for c in self.ready()["checks"] if c["criterion"] == name)
 
-    def row(self, field, campaign="full_integral"):
+    def row(self, field, campaign="historical_baseline_20261112"):
         baseline = audit.load_historical(self.host)
         result = audit.compare(self.host, baseline, self.current)
         return next(r for r in result["rows"]
@@ -185,12 +186,12 @@ class HostAuditTests(unittest.TestCase):
     def freeze(self, image=IMAGE):
         path = self.out / "meta/protocol_frozen.json"
         self.write(path, {"host_commit": COMMIT, "image_id": image,
-                          "image_tag": "sas-agent:article", "script_sha256": {}})
+                          "image_tag": "sas-agent:evaluation", "script_sha256": {}})
         return path
 
     def args(self, mode="host_ready", wait=False):
         return argparse.Namespace(
-            mode=mode, out_root=self.out, image="sas-agent:article",
+            mode=mode, out_root=self.out, image="sas-agent:evaluation",
             python="synthetic-python", certs_dir=None,
             target="readiness_polling_sensitivity", port=None, wait=wait,
             timeout=10.0, interval=5.0, frozen_protocol=None,
@@ -202,7 +203,7 @@ class HostAuditTests(unittest.TestCase):
 
     def test_01_read_historical_references(self):
         baseline = audit.load_historical(self.host)
-        fields = baseline["campaigns"]["full_integral"]["fields"]
+        fields = baseline["campaigns"]["historical_baseline_20261112"]["fields"]
         self.assertEqual(fields["os.kernel"]["value"], "6.17.0-test")
         self.assertEqual(fields["cpu.governors"]["value"], ["powersave"])
         self.assertEqual(fields["docker.image_id"]["value"], IMAGE)
@@ -214,9 +215,9 @@ class HostAuditTests(unittest.TestCase):
     def test_02_preserve_differences_between_historical_campaigns(self):
         baseline = audit.load_historical(self.host)
         diffs = {d["field"]: d for d in baseline["differences_between_campaigns"]}
-        self.assertEqual(diffs["git.commit"]["full_integral"]["value"], COMMIT)
-        self.assertEqual(diffs["git.commit"]["complementary"]["value"], OTHER_COMMIT)
-        self.assertEqual(self.row("python.packages.httpx", "complementary")["state"],
+        self.assertEqual(diffs["git.commit"]["historical_baseline_20261112"]["value"], COMMIT)
+        self.assertEqual(diffs["git.commit"]["historical_baseline_20261113"]["value"], OTHER_COMMIT)
+        self.assertEqual(self.row("python.packages.httpx", "historical_baseline_20261113")["state"],
                          "unavailable_historical")
 
     def test_03_equivalent_configuration(self):
@@ -309,7 +310,7 @@ class HostAuditTests(unittest.TestCase):
         self.assertIn("swap_activity", self.ready()["blocking"])
 
     def test_16_docker_unavailable_diagnostic_still_records(self):
-        docker = audit.docker_inventory(self.host, "sas-agent:article", [19717])
+        docker = audit.docker_inventory(self.host, "sas-agent:evaluation", [19717])
         self.assertFalse(docker["available"])
         self.current["docker"] = docker
         code, directory, readiness = self.run_synthetic("host_audit")
@@ -521,7 +522,7 @@ class HostAuditTests(unittest.TestCase):
         self.host.run = mock.Mock(side_effect=docker)
         with mock.patch.dict(os.environ, {"DOCKER_HOST": "", "DOCKER_CONTEXT": "",
                                          "SYNTHETIC_TOKEN": secret}):
-            result = audit.docker_inventory(self.host, "sas-agent:article", [19717])
+            result = audit.docker_inventory(self.host, "sas-agent:evaluation", [19717])
         self.assertEqual(result["image_id"], IMAGE)
         self.assertNotIn(secret, json.dumps(result))
         for args in calls:
@@ -570,18 +571,18 @@ class HostAuditTests(unittest.TestCase):
         self.write(self.repo / "main.py", "production")
         baseline = audit.load_historical(self.host)
         blob = audit.git_blob_hash(self.repo / "main.py")
-        baseline["campaigns"]["full_integral"]["production_tree"] = {"main.py": blob}
+        baseline["campaigns"]["historical_baseline_20261112"]["production_tree"] = {"main.py": blob}
         self.current["git"]["production_sha256"] = {
             "main.py": self.host.digest(self.repo / "main.py")}
         self.current["docker"]["image_id"] = OTHER_IMAGE
         result = audit.compare(self.host, baseline, self.current)
-        eq = result["production_equivalence"]["full_integral"]
+        eq = result["production_equivalence"]["historical_baseline_20261112"]
         self.assertTrue(eq["production_source_equivalent"])
         self.assertEqual(eq["image_content_assessment"],
                          "not_verified_without_starting_container")
         self.write(self.repo / "main.py", "modified")
         result = audit.compare(self.host, baseline, self.current)
-        self.assertFalse(result["production_equivalence"]["full_integral"]
+        self.assertFalse(result["production_equivalence"]["historical_baseline_20261112"]
                          ["production_source_equivalent"])
 
     def test_35_partial_inventory_collection(self):
@@ -594,7 +595,7 @@ class HostAuditTests(unittest.TestCase):
                 mock.patch.object(audit.shutil, "disk_usage",
                                   return_value=SimpleNamespace(total=100 << 30, free=50 << 30)):
             result = audit.collect(
-                self.host, out_root=self.out, image="sas-agent:article",
+                self.host, out_root=self.out, image="sas-agent:evaluation",
                 interpreter=str(self.repo / "missing-python"), ports=[19717], certs=None)
         self.assertFalse(result["python"]["available"])
         self.assertFalse(result["docker"]["available"])
@@ -603,7 +604,7 @@ class HostAuditTests(unittest.TestCase):
         self.assertFalse(readiness["admitted"])
         self.assertIn("certificates", readiness["warnings"])
 
-    # P1-03 review: synthetic frozen plans, Docker locality, clock and certificates.
+    # Host audit: synthetic frozen plans, Docker locality, clock and certificates.
     def prepare_review_fixture(self):
         for rel in ("benchmarks/load/integrated_band_profile_plan.py",
                     "benchmarks/load/provisioning_validation.py",
@@ -677,7 +678,7 @@ class HostAuditTests(unittest.TestCase):
                 }
             config = {
                 "seed": 42, "repeats": 1, "conditions": ["selective", "joint"],
-                "order": "fixed", "image": "sas-agent:article", "base_port": 21000,
+                "order": "fixed", "image": "sas-agent:evaluation", "base_port": 21000,
                 "populations": {"A": 10, "B": 6, "C": 4},
                 "profiles": refs, "profile_delivery": "file",
             }
@@ -734,7 +735,7 @@ class HostAuditTests(unittest.TestCase):
                 plan.update({
                     "experiment": campaign, "seed": 304242, "warmup": 0,
                     "profile_sha256": profiles, "scripts": scripts,
-                    "commit": COMMIT, "image_id": IMAGE, "image_tag": "sas-agent:article",
+                    "commit": COMMIT, "image_id": IMAGE, "image_tag": "sas-agent:evaluation",
                     "protocol_sha256": self.file_hash(protocol_path),
                     "cert_sha256": {name: self.file_hash(self.certs / name)
                                     for name in audit.PUBLIC_CERTS},
@@ -773,7 +774,7 @@ class HostAuditTests(unittest.TestCase):
                                side_effect=lambda *a, **k: copy.deepcopy(self.current)):
             return audit.run_audit(self.host, args)
 
-    def test_36_p0_01_actual_frozen_path(self):
+    def test_36_integrated_band_profile_actual_frozen_path(self):
         path = self.make_review_plan()
         self.assertEqual(path, self.out / "meta/integrated_band_profile_frozen.json")
         result = self.assert_frozen()
@@ -836,7 +837,7 @@ class HostAuditTests(unittest.TestCase):
         self.mutate_plan(path, lambda p: p["configuration"].update(seed=43))
         self.assert_frozen("failed")
 
-    def test_44_valid_p0_02_plan(self):
+    def test_44_valid_provisioning_validation_plan(self):
         path = self.make_review_plan("provisioning_validation")
         self.assert_frozen(target="provisioning_validation", required=True)
         data = json.loads(path.read_text())
@@ -847,13 +848,13 @@ class HostAuditTests(unittest.TestCase):
         self.write(path, data)
         self.assert_frozen("failed", target="provisioning_validation")
 
-    def test_45_valid_p0_03_plan(self):
+    def test_45_valid_persistent_mtls_revocation_plan(self):
         path = self.make_review_plan("persistent_mtls_revocation")
         self.assert_frozen(target="persistent_mtls_revocation", required=True)
         self.mutate_plan(path, lambda p: p.update(repetitions=2))
         self.assert_frozen("failed", target="persistent_mtls_revocation")
 
-    def test_46_valid_p1_02_plan(self):
+    def test_46_valid_readiness_polling_sensitivity_plan(self):
         self.make_review_plan("readiness_polling_sensitivity")
         self.assert_frozen(target="readiness_polling_sensitivity", required=True)
         protocol = self.out / "meta/protocol_frozen.json"
@@ -972,7 +973,7 @@ class HostAuditTests(unittest.TestCase):
                 mock.patch.object(audit.platform, "machine", return_value="x86_64"), \
                 mock.patch.object(audit.platform, "node", return_value="synthetic-host"), \
                 mock.patch.object(audit.platform, "system", return_value="Linux"):
-            docker = audit.docker_inventory(self.host, "sas-agent:article", [19717])
+            docker = audit.docker_inventory(self.host, "sas-agent:evaluation", [19717])
         self.current["docker"] = docker
         return docker
 
@@ -1227,7 +1228,7 @@ class HostAuditTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("certificates", readiness["blocking"])
 
-    def test_69_p1_02_missing_ecdsa_certificate(self):
+    def test_69_readiness_polling_sensitivity_missing_ecdsa_certificate(self):
         self.make_review_plan("readiness_polling_sensitivity")
         (self.certs / "server-ecc.cert").unlink()
         self.refresh_certs()
@@ -1252,7 +1253,7 @@ class HostAuditTests(unittest.TestCase):
         self.assertEqual(code, 0, readiness["blocking"])
         self.assertIn("ecdsa_listener", readiness["warnings"])
 
-    def test_71_p0_03_temporary_pki_generated_during_execution(self):
+    def test_71_persistent_mtls_revocation_temporary_pki_generated_during_execution(self):
         self.make_review_plan("persistent_mtls_revocation")
         shutil.rmtree(self.certs)
         self.refresh_certs()
@@ -1305,6 +1306,110 @@ class HostAuditTests(unittest.TestCase):
                 mock.patch("io.open", side_effect=guarded(original_io_open)):
             self.assert_frozen("failed", target="readiness_polling_sensitivity")
 
+
+
+    def record_historical_image_tags(self):
+        for directory in audit.history_compat.PUBLISHED_CAMPAIGN_DIRS.values():
+            path = self.repo / audit.HISTORICAL / "meta/campaigns" / directory / "protocol_frozen.json"
+            data = json.loads(path.read_text())
+            data["image_tag"] = "sas-agent:historical"
+            self.write(path, data)
+
+    def test_72_different_tags_with_same_image_id(self):
+        self.record_historical_image_tags()
+        baseline = audit.load_historical(self.host)
+        result = audit.compare(self.host, baseline, self.current)
+        for campaign in audit.CAMPAIGNS:
+            eq = result["production_equivalence"][campaign]
+            self.assertEqual(eq["historical_image_tag"], "sas-agent:historical")
+            self.assertEqual(eq["current_image_tag"], "sas-agent:evaluation")
+            self.assertFalse(eq["image_tag_equivalent"])
+            self.assertTrue(eq["image_id_equivalent"])
+            self.assertEqual(eq["image_comparison"], "different_tags_same_image")
+            self.assertEqual(eq["image_content_assessment"], "same_immutable_image_id")
+
+    def test_73_different_image_ids_regardless_of_tags(self):
+        self.record_historical_image_tags()
+        baseline = audit.load_historical(self.host)
+        self.current["docker"]["image_id"] = OTHER_IMAGE
+        for tag in ("sas-agent:historical", "sas-agent:evaluation"):
+            with self.subTest(tag=tag):
+                self.current["docker"]["image_tag"] = tag
+                result = audit.compare(self.host, baseline, self.current)
+                for campaign in audit.CAMPAIGNS:
+                    eq = result["production_equivalence"][campaign]
+                    self.assertFalse(eq["image_id_equivalent"])
+                    self.assertEqual(eq["image_comparison"], "different_image_ids")
+                    self.assertEqual(eq["image_content_assessment"],
+                                     "not_verified_without_starting_container")
+        self.current["docker"]["image_id"] = None
+        result = audit.compare(self.host, baseline, self.current)
+        self.assertEqual(result["production_equivalence"][audit.CAMPAIGNS[0]]["image_comparison"],
+                         "unavailable")
+
+    def test_74_distinct_historical_datasets_and_thermal_records(self):
+        datasets = (
+            ("historical_baseline_20261112", "full_integral", COMMIT, 61.0),
+            ("historical_baseline_20261113", "complementary", OTHER_COMMIT, 62.0),
+        )
+        for _, directory, _, temperature in datasets:
+            self.write(self.repo / audit.HISTORICAL / "meta/host_telemetry" / directory
+                       / "thermal_gate_test.json", {"tctl_c": temperature, "max_tctl_c": temperature})
+        history = self.repo / audit.HISTORICAL
+        before = {str(p.relative_to(history)): p.read_bytes()
+                  for p in history.rglob("*") if p.is_file()}
+        baseline = audit.load_historical(self.host)
+        self.assertEqual(set(baseline["campaigns"]), {d[0] for d in datasets})
+        for campaign, directory, commit, temperature in datasets:
+            entry = baseline["campaigns"][campaign]
+            self.assertEqual(entry["fields"]["git.commit"]["value"], commit)
+            self.assertEqual(len(entry["thermal_records"]), 1)
+            thermal = entry["thermal_records"][0]
+            self.assertIn(f"/host_telemetry/{directory}/", thermal["source"])
+            self.assertEqual(thermal["max_tctl_c"], temperature)
+        after = {str(p.relative_to(history)): p.read_bytes()
+                 for p in history.rglob("*") if p.is_file()}
+        self.assertEqual(before, after)
+
+        # A missing dataset must not be replaced by the other dataset.
+        shutil.rmtree(history / "meta/campaigns/complementary")
+        baseline = audit.load_historical(self.host)
+        self.assertEqual(
+            baseline["campaigns"]["historical_baseline_20261112"]["fields"]["git.commit"]["value"],
+            COMMIT)
+        self.assertIsNone(
+            baseline["campaigns"]["historical_baseline_20261113"]["fields"]["git.commit"]["value"])
+
+    def test_75_only_exact_known_local_archives_are_recognized(self):
+        known = [
+            "tnsm-2026-12135-complementary-20261113T141440Z.tar.gz",
+            "tnsm-2026-12135-complementary-20261113T141440Z.tar.gz.sha256",
+        ]
+        unknown = [known[0] + ".bak", "benchmarks/" + known[0]]
+        for name in known + unknown:
+            self.write(self.repo / name, "synthetic")
+        self.git_status = "".join(f"?? {name}\0" for name in known + unknown)
+        git = audit.git_inventory(self.host)
+        self.assertEqual(git["known_historical_archives_untracked"], sorted(known))
+        self.assertEqual(git["other_untracked_count"], 2)
+        self.assertEqual(git["other_untracked_experimental_count"], 1)
+        self.assertEqual(
+            audit.history_compat.known_local_archives({"known_complementary_untracked": known}),
+            known)
+        for name in known + unknown:
+            self.assertEqual((self.repo / name).read_text(), "synthetic")
+
+    def test_76_frozen_protocol_keeps_image_and_component_checks(self):
+        self.make_review_plan()
+        self.assert_frozen()
+        protocol = self.out / "meta/protocol_frozen.json"
+        before = protocol.read_bytes()
+        self.current["docker"]["image_id"] = OTHER_IMAGE
+        self.assert_frozen("failed")
+        self.current["docker"]["image_id"] = IMAGE
+        self.current["docker"]["image_tag"] = "sas-agent:historical"
+        self.assert_frozen("failed")
+        self.assertEqual(protocol.read_bytes(), before)
 
 
 if __name__ == "__main__":

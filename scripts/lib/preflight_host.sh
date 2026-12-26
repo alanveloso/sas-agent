@@ -9,7 +9,7 @@ set -Eeuo pipefail
 # Usage:
 #   ./scripts/lib/preflight_host.sh
 #   ./scripts/lib/preflight_host.sh --wait
-#   ./scripts/lib/preflight_host.sh --image sas-agent:article
+#   ./scripts/lib/preflight_host.sh --image sas-agent:evaluation
 #   MAX_TEMP_C=65 MAX_LOAD_1M=1.5 ./scripts/lib/preflight_host.sh --wait
 #
 # Exit codes:
@@ -28,7 +28,7 @@ MIN_FREE_DISK_GB="${MIN_FREE_DISK_GB:-15}"
 MAX_WAIT_SECONDS="${MAX_WAIT_SECONDS:-1800}"
 WAIT_INTERVAL_SECONDS="${WAIT_INTERVAL_SECONDS:-15}"
 
-ARTICLE_IMAGE="${ARTICLE_IMAGE:-sas-agent:article}"
+EVALUATION_IMAGE="${EVALUATION_IMAGE:-${ARTICLE_IMAGE:-sas-agent:evaluation}}"
 MANIFEST_DIR="${MANIFEST_DIR:-artifacts/manifests}"
 ALLOW_CONTAINERS_REGEX="${ALLOW_CONTAINERS_REGEX:-^$}"
 REQUIRE_AC_POWER="${REQUIRE_AC_POWER:-1}"
@@ -74,7 +74,8 @@ Environment variables:
   MIN_FREE_DISK_GB         Minimum free disk space. Default: 15
   MAX_WAIT_SECONDS         Maximum wait time in --wait mode. Default: 1800
   WAIT_INTERVAL_SECONDS    Polling interval in --wait mode. Default: 15
-  ARTICLE_IMAGE            Docker image to verify. Default: sas-agent:article
+  EVALUATION_IMAGE            Docker image to verify. Default: sas-agent:evaluation
+                              Legacy fallback: ARTICLE_IMAGE
   MANIFEST_DIR             Report directory. Default: artifacts/manifests
   ALLOW_CONTAINERS_REGEX   Regex for allowed running container names.
   REQUIRE_AC_POWER         1 to require AC power, 0 to disable. Default: 1
@@ -134,7 +135,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --image)
             [[ $# -ge 2 ]] || { usage; exit 2; }
-            ARTICLE_IMAGE="$2"
+            EVALUATION_IMAGE="$2"
             shift 2
             ;;
         --manifest-dir)
@@ -177,7 +178,7 @@ mkdir -p "$MANIFEST_DIR"
 
 REPORT_PATH="$MANIFEST_DIR/preflight-$(date -u +'%Y%m%dT%H%M%SZ').json"
 
-log "=== SAS Agent article preflight ==="
+log "=== SAS Agent evaluation preflight ==="
 log "Repository: $REPO_ROOT"
 log "Host:       $HOSTNAME_VALUE"
 log "Started:    $STARTED_AT_UTC"
@@ -454,13 +455,13 @@ else
         ok "No unrelated Docker containers are running."
     fi
 
-    if docker image inspect "$ARTICLE_IMAGE" >/dev/null 2>&1; then
-        DOCKER_IMAGE_ID="$(docker image inspect "$ARTICLE_IMAGE" --format '{{.Id}}')"
+    if docker image inspect "$EVALUATION_IMAGE" >/dev/null 2>&1; then
+        DOCKER_IMAGE_ID="$(docker image inspect "$EVALUATION_IMAGE" --format '{{.Id}}')"
         DOCKER_IMAGE_DIGEST="$(
-            docker image inspect "$ARTICLE_IMAGE" \
+            docker image inspect "$EVALUATION_IMAGE" \
                 --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}none{{end}}'
         )"
-        ok "Docker image found: $ARTICLE_IMAGE"
+        ok "Docker image found: $EVALUATION_IMAGE"
         ok "Image ID: $DOCKER_IMAGE_ID"
         if [[ "$DOCKER_IMAGE_DIGEST" == "none" ]]; then
             warn "Image has no RepoDigest; record the immutable image ID."
@@ -468,9 +469,9 @@ else
             ok "Image digest: $DOCKER_IMAGE_DIGEST"
         fi
     elif [[ "$REQUIRE_IMAGE" == "1" ]]; then
-        fail "Required Docker image was not found: $ARTICLE_IMAGE"
+        fail "Required Docker image was not found: $EVALUATION_IMAGE"
     else
-        warn "Docker image was not found: $ARTICLE_IMAGE"
+        warn "Docker image was not found: $EVALUATION_IMAGE"
     fi
 fi
 log
@@ -732,7 +733,7 @@ COMPLETED_AT_UTC="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 
 export REPORT_PATH SCRIPT_VERSION STARTED_AT_UTC COMPLETED_AT_UTC
 export HOSTNAME_VALUE REPO_ROOT GIT_COMMIT GIT_BRANCH GIT_DIRTY_COUNT
-export AC_POWER NTP_SYNC DOCKER_VERSION ARTICLE_IMAGE DOCKER_IMAGE_ID
+export AC_POWER NTP_SYNC DOCKER_VERSION EVALUATION_IMAGE DOCKER_IMAGE_ID
 export DOCKER_IMAGE_DIGEST TCTL_C LOAD_1M CPU_BUSY_PCT GOVERNORS TURBO_STATE
 export AVAILABLE_MEM_MB SWAP_IN SWAP_OUT REPO_FREE_GB DOCKER_ROOT DOCKER_FREE_GB
 export IO_PRESSURE_AVG10 CPU_MODEL LOGICAL_CPUS KERNEL_VERSION OS_PRETTY PYTHON_VERSION
@@ -787,7 +788,7 @@ report = {
     },
     "docker": {
         "version": os.environ.get("DOCKER_VERSION"),
-        "image": os.environ.get("ARTICLE_IMAGE"),
+        "image": os.environ.get("EVALUATION_IMAGE"),
         "image_id": os.environ.get("DOCKER_IMAGE_ID"),
         "image_digest": os.environ.get("DOCKER_IMAGE_DIGEST"),
         "root_dir": os.environ.get("DOCKER_ROOT"),

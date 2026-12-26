@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P1-03: read-only host inventory, historical comparison and admission audit."""
+"""Read-only host inventory, historical comparison and admission audit."""
 
 from __future__ import annotations
 
@@ -30,11 +30,18 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "1.0.0"
 HISTORICAL = "evidence/experiments"
-CAMPAIGNS = ("full_integral", "complementary")
-KNOWN_UNTRACKED = (
-    "tnsm-2026-12135-complementary-20261113T141440Z.tar.gz",
-    "tnsm-2026-12135-complementary-20261113T141440Z.tar.gz.sha256",
-)
+def _load_historical_evidence():
+    import types
+    path = ROOT / "scripts/lib/historical_evidence.py"
+    module = types.ModuleType("_sas_historical_evidence")
+    module.__file__ = str(path)
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module.__dict__)
+    return module
+
+
+history_compat = _load_historical_evidence()
+CAMPAIGNS = (history_compat.BASELINE_20261112, history_compat.BASELINE_20261113)
+KNOWN_UNTRACKED = history_compat.KNOWN_LOCAL_ARCHIVES
 PROFILES = (
     "benchmarks/profiles/cbrs_winnforum.json",
     "benchmarks/profiles/br_anatel_privativa.json",
@@ -44,7 +51,7 @@ PROFILES = (
 DEPENDENCY_FILES = ("requirements.txt", "benchmarks/requirements.txt", "Dockerfile",
                     "Dockerfile.core", "Dockerfile.harness")
 SCRIPTS = (
-    "scripts/lib/experiment_host_audit.py", "scripts/evaluate.sh",
+    "scripts/lib/experiment_host_audit.py", "scripts/lib/historical_evidence.py", "scripts/evaluate.sh",
     "scripts/lib/run_campaign.sh", "scripts/lib/preflight_host.sh",
     "scripts/build_images.sh", "benchmarks/load/build_images.sh",
     "benchmarks/load/common.py", "benchmarks/load/unified_coldstart.py",
@@ -356,7 +363,8 @@ def load_historical(host: Host) -> dict[str, Any]:
 
     raw: dict[str, Any] = {}
     for campaign in CAMPAIGNS:
-        base = f"{HISTORICAL}/meta/campaigns/{campaign}"
+        directory = history_compat.campaign_directory(repo / HISTORICAL, campaign)
+        base = f"{HISTORICAL}/meta/campaigns/{directory}"
         fields: dict[str, Any] = {}
         entry: dict[str, Any] = {"fields": fields, "files": {}, "configuration": {},
                                  "thermal_records": []}
@@ -373,16 +381,16 @@ def load_historical(host: Host) -> dict[str, Any]:
                 fields[field]["observations"].append(observation)
 
         paths = {name: f"{base}/{name}" for name in (
-            "protocol_frozen.json", "preflight_snapshot.json", "preflight_article.txt",
+            "protocol_frozen.json", "preflight_snapshot.json", history_compat.HISTORICAL_PREFLIGHT_FILE,
             "agent_sha.txt", "image_id.txt")}
         protocol = read_source(paths["protocol_frozen.json"])
         snapshot = read_source(paths["preflight_snapshot.json"])
-        text = read_source(paths["preflight_article.txt"], "text")
+        text = read_source(paths[history_compat.HISTORICAL_PREFLIGHT_FILE], "text")
         agent = read_source(paths["agent_sha.txt"], "text").strip()
         image = read_source(paths["image_id.txt"], "text").strip()
         raw[campaign] = protocol
 
-        pp, sp, tp = paths["protocol_frozen.json"], paths["preflight_snapshot.json"], paths["preflight_article.txt"]
+        pp, sp, tp = paths["protocol_frozen.json"], paths["preflight_snapshot.json"], paths[history_compat.HISTORICAL_PREFLIGHT_FILE]
         add("git.commit", protocol.get("host_commit"), pp, "host_commit")
         add("git.commit", snapshot.get("host_commit"), sp, "host_commit")
         add("git.commit", agent, paths["agent_sha.txt"])
@@ -477,7 +485,8 @@ def load_historical(host: Host) -> dict[str, Any]:
             if (m := re.match(r"\s*\[(FAIL|WARN)\]\s*(.+)", line))
         ]
 
-        thermal_dir = repo / HISTORICAL / "meta/host_telemetry" / campaign
+        thermal_dir = repo / HISTORICAL / "meta/host_telemetry" / history_compat.campaign_directory(
+            repo / HISTORICAL, campaign, "host_telemetry")
         for path in sorted(thermal_dir.glob("thermal_gate_*.json")):
             rel = str(path.relative_to(repo))
             record = read_source(rel)
@@ -1384,7 +1393,7 @@ def git_inventory(host: Host) -> dict[str, Any]:
         "unstaged": sorted(unstaged) if status is not None else None,
         "tracked_changes": sorted(set(staged) | set(unstaged)) if status is not None else None,
         "untracked_count": len(untracked) if status is not None else None,
-        "known_complementary_untracked": sorted(set(untracked) & set(KNOWN_UNTRACKED)),
+        "known_historical_archives_untracked": sorted(set(untracked) & set(KNOWN_UNTRACKED)),
         "other_untracked_count": len(other) if status is not None else None,
         "other_untracked_experimental_count": len(relevant_other) if status is not None else None,
         "script_sha256": hashes(SCRIPTS), "profile_sha256": hashes(PROFILES),
@@ -1661,7 +1670,26 @@ def compare(host: Host, baseline: dict[str, Any], current: dict[str, Any]) -> di
         current_image = get(current, "docker.image_id")
         same_image = (historical_image == current_image
                       if historical_image and current_image else None)
+        historical_tag = get(entry, "configuration.image_tag.value")
+        current_tag = get(current, "docker.image_tag")
+        same_tag = (historical_tag == current_tag
+                    if not missing(historical_tag) and not missing(current_tag) else None)
+        if same_image is True:
+            image_comparison = (
+                "same_tag_same_image" if same_tag is True else
+                "different_tags_same_image" if same_tag is False else "same_image_tag_unavailable"
+            )
+        elif same_image is False:
+            image_comparison = "different_image_ids"
+        else:
+            image_comparison = "unavailable"
         equivalence[campaign] = {
+            "historical_image_tag": historical_tag,
+            "current_image_tag": current_tag,
+            "historical_image_id": historical_image,
+            "current_image_id": current_image,
+            "image_tag_equivalent": same_tag,
+            "image_comparison": image_comparison,
             "historical_commit": commit,
             "production_source_equivalent": source_equal,
             "changed_production_files": changed,
@@ -1881,7 +1909,7 @@ def frozen_integrity(host: Host, out_root: Path, current: dict[str, Any],
     for p in known:
         if present(p):
             paths.append((p, False))
-    # Include other complementary plan directories without scanning historical evidence.
+    # Include other experimental plan directories without scanning historical evidence.
     if out_root.is_dir():
         try:
             for p in sorted(out_root.glob("*/plan.json")):
@@ -2121,7 +2149,7 @@ def frozen_integrity(host: Host, out_root: Path, current: dict[str, Any],
                 image = get(manifest, "image.id")
                 commit = (manifest.get("commit") if campaign == "integrated_band_profile"
                           else get(manifest, "git.commit"))
-            # P0-01 writes an initial manifest before resolving the image.
+            # The integrated band profile collector writes an initial manifest before resolving the image.
             initial = campaign == "integrated_band_profile" and manifest.get("status") in (
                 "preparing", "preparation_failed", "failed", "interrupted")
             if image is not None or not initial:
@@ -2191,7 +2219,7 @@ def frozen_integrity(host: Host, out_root: Path, current: dict[str, Any],
         else:
             for key in ("image_id", "expected_image_id"):
                 if key in plan:
-                    # P0-02 and P0-03 producers allow an unspecified image ID.
+                    # Provisioning validation and persistent mTLS revocation producers allow an unspecified image ID.
                     if key == "expected_image_id" and plan[key] is None:
                         continue
                     check(source, key, plan[key], docker.get("image_id"))
@@ -2335,7 +2363,7 @@ def frozen_integrity(host: Host, out_root: Path, current: dict[str, Any],
         }
         if not is_protocol and known.get(path) == "integrated_band_profile":
             records[source]["provenance_note"] = (
-                "O plano congelado da P0-01 registra a tag da imagem; "
+                "O plano congelado do experimento integrado de perfis de banda registra a tag da imagem; "
                 "commit e ID da imagem são registrados nos manifestos de execução."
             )
 
@@ -2517,7 +2545,7 @@ def evaluate(current: dict[str, Any], frozen: dict[str, Any],
         True if local is True and docker.get("available") is True else
         False if local is False else None,
         "Docker daemon on the monitored host",
-        "Verifique manualmente o contexto Docker ativo; a campanha complementar requer "
+        "Verifique manualmente o contexto Docker ativo; a campanha experimental requer "
         "um daemon local, rootful ou rootless, no computador monitorado.")
     differences = locality.get("configuration_differences") or []
     if differences:
@@ -2541,9 +2569,9 @@ def evaluate(current: dict[str, Any], frozen: dict[str, Any],
     other = git.get("other_untracked_count")
     add("git_other_untracked", {
         "count": other, "experimental_count": git.get("other_untracked_experimental_count"),
-        "known_complementary_preserved": git.get("known_complementary_untracked", [])},
+        "known_historical_archives_preserved": history_compat.known_local_archives(git)},
         None if other is None else other == 0, "review other untracked files",
-        "Revise os demais arquivos não rastreados, preservando os arquivos complementares conhecidos.",
+        "Revise os demais arquivos não rastreados, preservando os arquivos históricos locais conhecidos.",
         mandatory=False)
 
     ports = interference.get("ports") or {}
@@ -3024,7 +3052,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     default_out = ROOT / "evidence/runs" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     p.add_argument("--out-root", type=Path,
                    default=Path(os.environ.get("OUT_ROOT") or default_out))
-    p.add_argument("--image", default=os.environ.get("IMAGE_TAG") or "sas-agent:article")
+    p.add_argument("--image", default=os.environ.get("IMAGE_TAG") or "sas-agent:evaluation")
     p.add_argument("--python", default=os.environ.get("PY") or str(ROOT / ".venv/bin/python"))
     p.add_argument("--certs-dir", type=Path,
                    default=Path(os.environ["CERTS_DIR"]) if os.environ.get("CERTS_DIR") else None)

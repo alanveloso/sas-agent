@@ -1,4 +1,4 @@
-"""Synthetic P1-02 checks. No Docker daemon, certificates, sockets or real clocks."""
+"""Synthetic readiness polling sensitivity checks. No Docker daemon, certificates, sockets or real clocks."""
 
 from __future__ import annotations
 

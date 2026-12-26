@@ -7,7 +7,7 @@
 #
 # Usage:
 #   ./scripts/evaluate.sh help
-#   ./scripts/evaluate.sh host-preflight [--wait] [--image sas-agent:article]
+#   ./scripts/evaluate.sh host-preflight [--wait] [--image sas-agent:evaluation]
 #   OUT_ROOT=evidence/runs/<stamp> CERTS_DIR=... ./scripts/evaluate.sh preflight
 #   ./scripts/evaluate.sh freeze
 #   ./scripts/evaluate.sh <campaign-stage>   # see ./scripts/evaluate.sh stages
@@ -31,7 +31,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
 PY="${PY:-$REPO/.venv/bin/python}"
-IMAGE_TAG="${IMAGE_TAG:-sas-agent:article}"
+IMAGE_TAG="${IMAGE_TAG:-sas-agent:evaluation}"
 CAMPAIGN="$REPO/scripts/lib/run_campaign.sh"
 HOST_PREFLIGHT="$REPO/scripts/lib/preflight_host.sh"
 EXPERIMENTS="$REPO/evidence/experiments"
@@ -59,7 +59,7 @@ Campaign stages (resume via STAGE_*_DONE under OUT_ROOT):
 Collection / analysis:
   host-preflight     Host readiness checks (thermal, load, updates, git)
   host_audit         Read-only inventory and historical comparison (opt-in)
-  host_ready         Complementary campaign admission (opt-in; WAIT_FOR_STABILITY=1)
+  host_ready         Evaluation campaign admission (opt-in; WAIT_FOR_STABILITY=1)
   validate           Validate published evidence/experiments
   tables             Regenerate analysis tables
   figures            Regenerate analysis figures

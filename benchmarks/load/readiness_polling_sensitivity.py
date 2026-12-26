@@ -1,4 +1,4 @@
-"""Opt-in P1-02: paired cold starts and one Registration, no SAS retries."""
+"""Opt-in readiness polling sensitivity: paired cold starts and one Registration, no SAS retries."""
 
 from __future__ import annotations
 

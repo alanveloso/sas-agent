@@ -208,7 +208,7 @@ class CampaignTests(unittest.TestCase):
             "timestamp_utc": f"2026-11-12T21:{index:02d}:00Z",
             "git": {"commit": "a" * 40, "dirty": True}, "certs_fingerprint": "b" * 64,
             "script_hashes": {"lifecycle_decomp_bench.py": "c" * 64},
-            "image": {"tag": "article", "digest": "example@sha256:" + "d" * 64},
+            "image": {"tag": "evaluation", "digest": "example@sha256:" + "d" * 64},
             "platform": "Linux", "node": "test", "python_version": "3.12",
             "packages": {"httpx": "0.28.1"}, **changes,
         }
@@ -229,7 +229,7 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(report["counts"]["measured_cycles"], {"valid": 1200})
         self.assertEqual(report["counts"]["warmup_cycles"], {"warmup": 120})
         self.assertEqual(report["counts"]["raw_records"], 7920)
-        self.assertIsNone(report["complementary_complete_cases"])
+        self.assertIsNone(report["partial_complete_cases"])
         self.assertEqual(len(report["deployment_medians"]), 40)
         first, second = report["deployment_medians"][:2]
         self.assertEqual([first[op] for op in OPS], [18.5, 19.5, 20.5, 21.5, 22.5, 23.5])
@@ -260,7 +260,7 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(report["counts"]["observed_blocks"], 40)
         self.assertEqual(report["primary"]["status"], "incomplete")
         self.assertIsNone(report["primary"]["kendall_w"])
-        self.assertEqual(report["complementary_complete_cases"]["n_blocks"], 39)
+        self.assertEqual(report["partial_complete_cases"]["n_blocks"], 39)
         self.assertEqual(report["profile_statistics"][0]["deployments"], 4)
         self.assertEqual(report["profile_statistics"][0]["valid_cycles"], 149)
         self.assertEqual(report["profile_statistics"][0]["eligible_cycles"], 120)
@@ -280,7 +280,7 @@ class CampaignTests(unittest.TestCase):
         self.assertFalse(block["eligible"])
         self.assertEqual(report["primary"]["status"], "incomplete")
         self.assertIsNone(report["primary"]["p_value"])
-        self.assertEqual(report["complementary_complete_cases"]["n_blocks"], 2)
+        self.assertEqual(report["partial_complete_cases"]["n_blocks"], 2)
         self.assertEqual(report["operation_statistics"][0]["median_ms"], 33.5)
         self.assertIsNone(report["deployment_medians"][3]["grant"])
 
@@ -296,7 +296,7 @@ class CampaignTests(unittest.TestCase):
             self.add(rows=rows)
             report = ls.analyze(self.root)
             self.assertEqual(report["deployment_medians"][0]["grant"], 4)
-            results.append(report["complementary_complete_cases"])
+            results.append(report["partial_complete_cases"])
         self.assertEqual(results[0]["n_blocks"], 2)
         self.assertEqual(results[0], results[1])
 
@@ -357,7 +357,7 @@ class CampaignTests(unittest.TestCase):
                 report = ls.analyze(self.root)
                 self.assertIn(f"missing:{name}", report["deployment_medians"][0]["issues"])
                 self.assertIsNone(report["operation_statistics"][0]["median_ms"])
-                self.assertEqual(report["complementary_complete_cases"]["status"], "insufficient_blocks")
+                self.assertEqual(report["partial_complete_cases"]["status"], "insufficient_blocks")
 
     def test_incompatible_manifest(self):
         for field, value in (("profiles", [PROFILES[1]]), ("experiment", "lifecycle_sustained"),
@@ -374,7 +374,7 @@ class CampaignTests(unittest.TestCase):
     def test_incompatible_provenance(self):
         self.add()
         for key, change in (
-            ("image_digest", {"image": {"tag": "article", "digest": "example@sha256:" + "f" * 64}}),
+            ("image_digest", {"image": {"tag": "evaluation", "digest": "example@sha256:" + "f" * 64}}),
             ("collector_sha256", {"script_hashes": {"lifecycle_decomp_bench.py": "e" * 64}}),
             ("base_seed", {"seed": 43}), ("commit", {"git": {"commit": "e" * 40, "dirty": True}}),
         ):

@@ -1,16 +1,17 @@
-# Frozen article campaign helpers (optional).
-# Prefer: .venv/bin/python benchmarks/run_article_campaign.py
+# Preexisting benchmark suite helpers (optional).
+# Prefer: .venv/bin/python benchmarks/run_campaign.py
+# Evaluation pipeline: ./scripts/evaluate.sh pipeline plan
 
-.PHONY: test article-smoke article-eval tables figures
+.PHONY: test evaluation-smoke evaluation-run tables figures
 
 test:
 	.venv/bin/python -m unittest discover -s tests -v
 
-article-smoke:
-	.venv/bin/python benchmarks/run_article_campaign.py --smoke
+evaluation-smoke:
+	.venv/bin/python benchmarks/run_campaign.py --smoke
 
-article-eval:
-	.venv/bin/python benchmarks/run_article_campaign.py --allow-dirty
+evaluation-run:
+	.venv/bin/python benchmarks/run_campaign.py --allow-dirty
 
 tables:
 	.venv/bin/python analysis/generate_tables.py

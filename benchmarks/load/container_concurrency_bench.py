@@ -1106,7 +1106,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                      help="fixed_per_agent: P devices per agent, total = K*P")
     p.add_argument("--repeats", type=int, default=DEFAULT_REPEATS)
     p.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    p.add_argument("--image", default="sas-agent:article")
+    p.add_argument("--image", default="sas-agent:evaluation")
     p.add_argument("--base-port", type=int, default=19200)
     p.add_argument("--certs-dir", type=Path, default=None)
     p.add_argument("--ready-timeout-sec", type=float, default=90.0)

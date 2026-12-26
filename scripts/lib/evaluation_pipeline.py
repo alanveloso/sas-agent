@@ -104,7 +104,7 @@ def files(base, folder):
 
 
 def components():
-    paths = {"scripts/lib/evaluation_pipeline.py", "scripts/lib/experiment_host_audit.py",
+    paths = {"scripts/lib/evaluation_pipeline.py", "scripts/lib/experiment_host_audit.py", "scripts/lib/historical_evidence.py",
              "scripts/lib/preflight_host.sh", "scripts/lib/run_campaign.sh", "scripts/evaluate.sh",
              "analysis/validate_integrated_band_profile.py", "analysis/provisioning_selection.py",
              "analysis/statistics.py", "domain/band_profile.py", "requirements.txt",
@@ -708,7 +708,7 @@ class Campaign:
         require(all(p.name == "00_host_audit" and p.is_dir() for p in self.root.iterdir()),
                 "OUT_ROOT already in use: choose a new directory or explicitly resume")
         commit = live_commit()
-        tag = os.environ.get("IMAGE_TAG") or "sas-agent:article"
+        tag = os.environ.get("IMAGE_TAG") or "sas-agent:evaluation"
         self.env = environment(self.root, tag, commit)
         # Establish a recoverable identity before starting prerequisite checks.
         self.identity = dict(id=self.root.name, started_utc=audit.utc(), version=VERSION,

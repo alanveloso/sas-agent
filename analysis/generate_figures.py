@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Generate article figures from campaign CSVs into ``artifacts/figures/<id>/``.
+"""Generate benchmark figures from campaign CSVs into ``artifacts/figures/<id>/``.
 
-Design for paper layout:
+Design for standalone figures:
   - one chart per file (no multi-panel figures);
-  - no plot titles (captions belong in LaTeX);
+  - no plot titles (captions are provided separately);
   - legends outside the axes when present (no overlap).
 
 Box plots are preferred; stacked bars only for composition.

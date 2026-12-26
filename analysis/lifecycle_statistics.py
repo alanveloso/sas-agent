@@ -110,7 +110,7 @@ def quartile(values: list[float], multiple: int) -> float | None:
 
 
 def describe(blocks: list[Row], ranks: Row) -> list[Row]:
-    """Deployment-level distributions, with inclusive (type 7) quartiles as in P0-04."""
+    """Deployment-level distributions, with inclusive (type 7) quartiles as in the first-ready measurement analysis."""
     result = []
     for op in OPS:
         values = sorted(b[op] for b in blocks)
@@ -430,7 +430,7 @@ def analyze(root: Path) -> Row:
         },
         "primary": test if complete else {"status": "incomplete", "n_blocks": len(blocks),
                                           "q": None, "p_value": None, "kendall_w": None},
-        "complementary_complete_cases": None if complete else test,
+        "partial_complete_cases": None if complete else test,
         "deployment_medians": deployments, "cycle_audit": audits,
         "operation_statistics": describe(blocks, test),
         "profile_statistics": profile_statistics(deployments),

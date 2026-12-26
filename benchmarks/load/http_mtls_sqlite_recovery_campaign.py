@@ -39,10 +39,20 @@ from common import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_IMAGE = os.environ.get("SAS_RECOVERY_IMAGE", "sas-agent:article")
+def _load_historical_evidence():
+    import types
+    path = ROOT / "scripts/lib/historical_evidence.py"
+    module = types.ModuleType("_sas_historical_evidence")
+    module.__file__ = str(path)
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module.__dict__)
+    return module
+
+
+history_compat = _load_historical_evidence()
+DEFAULT_IMAGE = os.environ.get("SAS_RECOVERY_IMAGE", "sas-agent:evaluation")
 DEFAULT_CERTS = [
     Path(os.environ["HARNESS_CERTS_DIR"]) if os.environ.get("HARNESS_CERTS_DIR") else None,
-    ROOT / "evidence/tnsm-2026-12135-controlled-20261111T205011Z/meta/harness_certs",
+    ROOT / history_compat.CONTROLLED_20261111_CERTS,
     ROOT.parent / "src" / "harness" / "certs",
 ]
 SUMMARY_FIELDS = [
@@ -368,10 +378,19 @@ def main() -> int:
     args = p.parse_args()
 
     out = args.out_dir.expanduser().resolve()
-    if "2026-12135/" in str(out).replace("\\", "/") and str(out).endswith(
-        "evidence/2026-12135"
-    ):
-        raise SystemExit("refusing to write into canonical evidence/2026-12135")
+    output_paths = [
+        out,
+        out / "cycles",
+        out / "cycles_done.txt",
+        out / "recovery_cycles_summary.csv",
+        out / "campaign_manifest.json",
+    ]
+    output_paths.extend(
+        out / "cycles" / f"cycle_{cycle:02d}.json"
+        for cycle in range(args.start_cycle, args.cycles + 1)
+    )
+    if any(history_compat.is_protected_historical_output(path) for path in output_paths):
+        raise SystemExit("refusing to write into protected historical evidence")
     out.mkdir(parents=True, exist_ok=True)
     cycles_dir = out / "cycles"
     cycles_dir.mkdir(exist_ok=True)
@@ -414,7 +433,7 @@ def main() -> int:
             "media_failure",
             "in_process_process_heartbeat",
         ],
-        "pilot_exclusion": "do not merge evidence/2026-12135-r18-* pilots",
+        "pilot_exclusion": "do not merge earlier historical pilot datasets",
     }
     (out / "campaign_manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"

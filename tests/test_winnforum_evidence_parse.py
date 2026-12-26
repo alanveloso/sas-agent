@@ -1,4 +1,4 @@
-"""Traceability of the article's 65 WInnForum cases (parse-only; no harness).
+"""Traceability of the historical 65 WInnForum cases (parse-only; no harness).
 
 The Aug-2026 evidence logs under ``benchmarks/data/`` are local and gitignored.
 When present, this test locks the claim that those logs contain 65 passing
@@ -35,7 +35,7 @@ EXPECTED_SUITES = {
     "local WInnForum evidence logs not present (gitignored)",
 )
 class WinnForumEvidenceParseTests(unittest.TestCase):
-    def test_article_evidence_has_65_passing_cases(self):
+    def test_historical_evidence_has_65_passing_cases(self):
         rows = []
         for log in sorted(EVIDENCE.glob("winnforum_*.log")):
             rows.extend(parser.parse_log(log))
