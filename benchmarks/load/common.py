@@ -469,6 +469,7 @@ class DockerRunSpec:
     labels: Mapping[str, str] | None = None
     remove_existing: bool = True
     timeout_sec: float = 120
+    publish_host: str | None = None
 
 
 def docker_rm(name: str) -> None:
@@ -493,7 +494,10 @@ def docker_run(spec: DockerRunSpec) -> str:
         "--name",
         spec.name,
         "-p",
-        f"{spec.host_port}:{spec.container_port}",
+        (
+            f"{spec.publish_host}:{spec.host_port}:{spec.container_port}"
+            if spec.publish_host else f"{spec.host_port}:{spec.container_port}"
+        ),
         "-v",
         f"{certs}:/app/src/harness/certs:ro",
         "-e",
