@@ -56,3 +56,15 @@ O estágio aceita os parâmetros de
 Uma interrupção pode ser retomada executando novamente o mesmo estágio com o
 mesmo `OUT_ROOT`; tentativas anteriores são preservadas. Alterações de parâmetros
 exigem um novo diretório de campanha.
+
+A retomada repete somente falhas de preparação, falhas do harness, interrupções
+externas e timeouts de infraestrutura sem falha prévia do sistema avaliado.
+Falhas do sistema, timeouts do sistema, violações e observações inconclusivas
+são preservados como resultados. O código de saída 3 indica coleta concluída
+com resultados experimentais desfavoráveis ou inconclusivos. O validador informa
+separadamente `integrity` e `functional_outcome`.
+
+As métricas comparáveis de A e B ficam em `logical_agents.csv`. As definições
+temporais e de continuidade são registradas em `metric_definitions`, no plano
+e no manifesto. A comparação pareada em `comparison.csv` informa a elegibilidade
+e o motivo de exclusão de cada métrica.

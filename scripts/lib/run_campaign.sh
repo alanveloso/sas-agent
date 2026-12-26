@@ -833,25 +833,38 @@ stage_integrated_band_profile() {
     args+=(--resume)
   fi
 
+  local previous_latest=""
+  if [[ -f "$out/latest_attempt.json" ]]; then
+    previous_latest="$(cat "$out/latest_attempt.json")"
+  fi
+
   local ec=0
   run_cmd integrated_band_profile "$PY" benchmarks/load/integrated_band_profile_bench.py \
     "${args[@]}" --image-id "$(image_id)" || ec=$?
 
   local validation=0
-  if [[ -f "$out/latest_attempt.json" ]]; then
+  if [[ -f "$out/latest_attempt.json" ]] \
+      && [[ "$(cat "$out/latest_attempt.json")" != "$previous_latest" ]]; then
     run_cmd integrated_band_profile_validate "$PY" \
       analysis/validate_integrated_band_profile.py "$out" \
       >"$out/validation_latest.json" || validation=$?
   else
     validation=1
   fi
-  if [[ "$ec" -ne 0 || "$validation" -ne 0 ]]; then
+  # Exit 3 means every scheduled run reached a retained experimental outcome,
+  # including unfavorable or inconclusive outcomes.
+  if [[ ( "$ec" -ne 0 && "$ec" -ne 3 ) || "$validation" -ne 0 ]]; then
     echo "FAIL integrated_band_profile exit=$ec validation=$validation" \
       >>"$OUT_ROOT/meta/failures.log"
-    [[ "$ec" -eq 0 ]] && ec="$validation"
+    [[ "$ec" -eq 0 || "$ec" -eq 3 ]] && ec="$validation"
     return "$ec"
   fi
   require_files integrated_band_profile "$out/latest_attempt.json" "$out/validation_latest.json"
+  if [[ "$ec" -eq 3 ]]; then
+    record_attempt integrated_band_profile "completed_with_experimental_findings" \
+      "intact evidence retained; see validation_latest.json"
+    log "integrated_band_profile collection complete; experimental findings are recorded in $out/validation_latest.json"
+  fi
   mark_done integrated_band_profile
 }
 

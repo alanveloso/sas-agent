@@ -275,11 +275,15 @@ class HarnessTestCase(unittest.TestCase):
         inst.container_id = f"container-{agent}"
         for device in inst.devices.values():
             device.cbsd_id = f"ibp_fcc/{device.serial}"
+            device.registered_id = device.cbsd_id
             device.state = "REGISTERED"
             if device.role == "population":
                 device.grant_id = f"grant-{agent}-{device.index}"
                 device.active = True
                 device.state = "AUTHORIZED"
+                now = datetime.now(timezone.utc)
+                device.grant_expire = now + timedelta(seconds=900)
+                device.transmit_expire = now + timedelta(seconds=60)
         return inst
 
 
@@ -343,7 +347,7 @@ class RequestTests(HarnessTestCase):
         inst = self.instance(run)
         inst.tasks = 1
         with patch.object(bench.time, "perf_counter", side_effect=[0.0, 1000.0]):
-            with self.assertRaises(bench.RunTimeout):
+            with self.assertRaises(bench.SystemTimeout):
                 run.quiesce(inst)
 
     def test_enforcement_does_not_change_expectation_after_response(self) -> None:
@@ -477,6 +481,8 @@ class ReplacementTests(HarnessTestCase):
         def snapshot(inst: bench.Instance, label: str) -> dict:
             return {
                 **inst.identity(),
+                **evidence.stamp(),
+                "devices": run.device_snapshot(inst),
                 "grants": {
                     d.grant_id: d.cbsd_id for d in inst.devices.values()
                     if d.role == "population" and d.active
@@ -487,22 +493,37 @@ class ReplacementTests(HarnessTestCase):
         def retire(inst: bench.Instance) -> dict:
             now = evidence.stamp()
             inst.stopped = True
+            inst.retired = True
             for d in inst.devices.values():
                 d.cbsd_id = None
                 d.grant_id = None
                 d.active = False
-            return {"admission_closed": now, "stopped": now}
+            result = {"admission_closed": now, "stopped": now}
+            run.procedure.setdefault(inst.agent, {})["withdrawal"] = result
+            return result
 
         def provision(inst: bench.Instance) -> None:
             inst.container_id = f"new-{inst.agent}"
+            inst.timing["start"] = evidence.stamp()
             inst.timing["ready"] = evidence.stamp()
             inst.timing["first_sas"] = evidence.stamp()
             for d in inst.devices.values():
-                d.cbsd_id = f"ibp_fcc/{d.serial}"
+                d.cbsd_id = f"replacement/{inst.agent}/{d.index}"
+                d.registered_id = d.cbsd_id
                 if d.role == "population":
                     d.grant_id = f"new-{inst.agent}-{d.index}"
                     d.active = True
                     d.state = "AUTHORIZED"
+                    now = datetime.now(timezone.utc)
+                    d.grant_expire = now + timedelta(seconds=900)
+                    d.transmit_expire = now + timedelta(seconds=60)
+            inst.timing["population_granted"] = evidence.stamp()
+            inst.timing["authorization_complete"] = evidence.stamp()
+            inst.timing["recovery_snapshot"] = {
+                **inst.identity(), "devices": run.device_snapshot(inst),
+            }
+            inst.timing["provisioned"] = evidence.stamp()
+            inst.transition_complete = True
 
         def enforce(inst: bench.Instance) -> None:
             for name in ("frequency_C", "frequency_C_replacement"):
@@ -517,6 +538,7 @@ class ReplacementTests(HarnessTestCase):
             stack.enter_context(patch.object(run, "provision", side_effect=provision))
             stack.enter_context(patch.object(run, "enforce", side_effect=enforce))
             stack.enter_context(patch.object(run, "start_probes"))
+            stack.enter_context(patch.object(run, "start_availability"))
             self.config["observation_timeout_sec"] = 0.000001
             run.intervene()
         return run, original
@@ -837,7 +859,12 @@ class EvidenceTests(HarnessTestCase):
                                   ("joint", "incomplete")):
             evidence.atomic_json(
                 attempt / "runs" / condition / "run.json",
-                {"repeat": 1, "condition": condition, "status": status},
+                {
+                    "repeat": 1, "condition": condition, "status": status,
+                    "failure_class": (
+                        "interrupted" if status == "incomplete" else "measured_system"
+                    ),
+                },
             )
         completed = bench.previous_completed(self.root, "hash")
         self.assertEqual(set(completed), {"r001_selective"})
@@ -850,6 +877,371 @@ class EvidenceTests(HarnessTestCase):
         self.assertNotIn("stage_integrated_band_profile", all_stages)
         entry = (ROOT / "scripts" / "evaluate.sh").read_text(encoding="utf-8")
         self.assertIn("integrated_band_profile", entry)
+
+
+class ReviewCorrectionTests(HarnessTestCase):
+    def execute_with(self, exc: BaseException) -> tuple[bench.IntegratedRun, dict]:
+        run = self.make_run()
+        with patch.object(run.docker, "create_network", return_value="network"), \
+                patch.object(bench.socket, "socket"), \
+                patch.object(run, "provision", side_effect=exc), \
+                patch.object(run.docker, "cleanup", return_value=[]):
+            result = run.execute()
+        return run, result
+
+    def store(self, result: dict, name: str = "attempt_1",
+              plan_hash: str = "hash") -> Path:
+        attempt = self.root / name
+        evidence.atomic_json(attempt / "manifest.json", {"plan_sha256": plan_hash})
+        target = attempt / "runs" / result["run_id"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        Path(result["directory"]).rename(target)
+        result = {**result, "directory": str(target)}
+        evidence.atomic_json(target / "run.json", result)
+        return target
+
+    def test_system_failure_is_retained_on_resume(self) -> None:
+        _, result = self.execute_with(bench.SystemFailure("authorization failed"))
+        self.assertEqual(result["status"], "system_failed")
+        self.assertEqual(result["failure_class"], "measured_system")
+        self.assertFalse(result["resume_eligible"])
+        self.assertIsNone(result["intervention"].get("operational_recovery_s"))
+        self.assertTrue(result["unavailable_metrics"])
+        self.store(result)
+        retained = bench.previous_completed(self.root, "hash")
+        self.assertEqual(retained["r001_selective"]["run_id"], result["run_id"])
+
+    def test_system_timeout_is_retained(self) -> None:
+        _, result = self.execute_with(bench.SystemTimeout("readiness timeout"))
+        self.assertEqual(result["status"], "system_timeout")
+        self.assertEqual(result["failure_class"], "system_timeout")
+        self.store(result)
+        self.assertIn("r001_selective", bench.previous_completed(self.root, "hash"))
+
+    def test_external_interruption_is_eligible_for_resume(self) -> None:
+        _, result = self.execute_with(KeyboardInterrupt())
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["failure_class"], "interrupted")
+        self.assertTrue(result["resume_eligible"])
+        target = self.store(result)
+        self.assertEqual(bench.previous_completed(self.root, "hash"), {})
+        self.assertTrue((target / "run.json").is_file())
+
+    def test_infrastructure_timeout_is_distinct(self) -> None:
+        _, result = self.execute_with(subprocess.TimeoutExpired(["docker", "run"], 1))
+        self.assertEqual(result["failure_class"], "infrastructure_timeout")
+        self.assertTrue(result["resume_eligible"])
+
+    def test_campaign_resume_does_not_repeat_system_failure(self) -> None:
+        config = copy.deepcopy(self.config)
+        config.update({
+            "repeats": 1, "conditions": ["selective"],
+            "thermal_gate": False, "cooldown_sec": 0,
+        })
+        profiles, campaign_plan = bench.make_plan(config)
+        certs = self.root / "certs"
+        certs.mkdir()
+        for name in ("ca.cert", "domain_proxy.cert", "domain_proxy.key",
+                     "server.cert", "server.key"):
+            (certs / name).write_text("test", encoding="utf-8")
+        out = self.root / "campaign"
+        out.mkdir()
+        calls = []
+
+        def fail(run: bench.IntegratedRun) -> dict:
+            calls.append(run.run_id)
+            with patch.object(run.docker, "create_network", return_value="network"), \
+                    patch.object(bench.socket, "socket"), \
+                    patch.object(run, "provision",
+                                 side_effect=bench.SystemFailure("failed")):
+                return original_execute(run)
+
+        original_execute = bench.IntegratedRun.execute
+        args = bench.parse_args([])
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(bench, "build_mtls_context", return_value=None))
+            stack.enter_context(patch.object(
+                bench.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, "sha256:image\n", ""),
+            ))
+            stack.enter_context(patch.object(
+                bench, "capture_manifest",
+                return_value={"git": {"commit": "abc"}, "script_hashes": {}},
+            ))
+            stack.enter_context(patch.object(bench, "image_digest", return_value=None))
+            stack.enter_context(patch.object(bench, "cleanup_previous_attempts"))
+            stack.enter_context(patch.object(bench.IntegratedRun, "execute", fail))
+            first = bench.execute_campaign(args, config, profiles, campaign_plan, certs, out)
+            args.resume = True
+            second = bench.execute_campaign(args, config, profiles, campaign_plan, certs, out)
+
+        self.assertEqual(first, 3)
+        self.assertEqual(second, 3)
+        self.assertEqual(len(calls), 1)
+        report = validator.validate(out)
+        self.assertEqual(report["integrity"], "pass")
+        self.assertEqual(report["functional_outcome"], "violations_observed")
+
+    def test_preserved_and_reestablished_devices_are_distinct(self) -> None:
+        run = self.make_run()
+        old = self.instance(run, "A")
+        before = {**old.identity(), "devices": run.device_snapshot(old)}
+        preserved = evidence.compare_devices(before, copy.deepcopy(before))["population"]
+        self.assertEqual(preserved["grants_preserved"], 2)
+        self.assertEqual(preserved["registrations_preserved"], 2)
+        self.assertEqual(preserved["grants_reestablished"], 0)
+
+        new = run.new_instance("A", 1)
+        for d in new.devices.values():
+            d.cbsd_id = f"different-server-id-{d.index}"
+            d.registered_id = d.cbsd_id
+            if d.role == "population":
+                d.grant_id = f"different-grant-{d.index}"
+                d.active = True
+                d.state = "GRANTED"
+        new.devices[0].state = "AUTHORIZED"
+        now = datetime.now(timezone.utc)
+        new.devices[0].grant_expire = now + timedelta(seconds=900)
+        new.devices[0].transmit_expire = now + timedelta(seconds=60)
+        after = {**new.identity(), "devices": run.device_snapshot(new)}
+        comparison = evidence.compare_devices(before, after)
+        population = comparison["population"]
+        self.assertEqual(population["grants_preserved"], 0)
+        self.assertEqual(population["grants_reestablished"], 2)
+        self.assertEqual(population["registrations_reestablished"], 2)
+        self.assertEqual(population["devices_reauthorized"], 1)
+        self.assertEqual(population["devices_not_reauthorized"], 1)
+        self.assertEqual(population["devices_not_reauthorized_indices"], [1])
+        self.assertEqual(population["registered_before"], 2)
+        self.assertEqual(comparison["auxiliary"]["registered_before"], 3)
+
+    def test_snapshot_uses_recorded_identifiers(self) -> None:
+        run = self.make_run()
+        inst = self.instance(run, "A")
+        inst.devices[0].cbsd_id = "arbitrary-id"
+        inst.devices[0].registered_id = "arbitrary-id"
+        container = {
+            "Id": "container-A",
+            "State": {"Running": True, "StartedAt": "start"},
+            "RestartCount": 0,
+            "Image": "sha256:image",
+        }
+        profile = Path(inst.resource.profile_path)
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        profile.write_text("{}", encoding="utf-8")
+        db = {
+            "registrations": ["arbitrary-id", inst.devices[-1].cbsd_id],
+            "grants": {"grant-A-0": "arbitrary-id"},
+            "grant_details": {"grant-A-0": {}},
+        }
+        with patch.object(run.docker, "owned", return_value=container), \
+                patch.object(run.docker, "command"), \
+                patch.object(run, "read_db", return_value=db):
+            snapshot = run.snapshot(inst, "test")
+        self.assertEqual(snapshot["persisted"]["registrations"], ["arbitrary-id"])
+        self.assertEqual(
+            snapshot["persisted_auxiliary"]["registrations"],
+            [inst.devices[-1].cbsd_id],
+        )
+
+    def test_unknown_snapshot_is_observation_error(self) -> None:
+        run = self.make_run()
+        inst = self.instance(run)
+        before = {
+            **inst.identity(),
+            "grants": {"g": "c"},
+            "registrations": ["c"],
+            "container_id": "id",
+            "started_at": "start",
+            "restart_count": 0,
+            "running": True,
+            "configuration_sha256": "x",
+            "profile_sha256": "p",
+            "image_id": "i",
+        }
+        after = copy.deepcopy(before)
+        after.update({"running": False, "snapshot_error": "docker unavailable",
+                      "container_id": None})
+        report = evidence.assess_continuity(
+            before=before, after=after, requests=[],
+            windows={"during": (0, 1)}, min_observations=1,
+        )
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertIn("container_id_unknown", report["observation_errors"])
+        self.assertNotIn("container_not_running", report["failures"])
+
+    def test_absence_of_independent_probes(self) -> None:
+        report = evidence.availability_summary(
+            [], 10.0, 20.0, probe_interval=1.0, min_observations=3,
+        )
+        self.assertEqual(report["endpoint"]["status"], "insufficient_data")
+        self.assertEqual(report["sas"]["status"], "insufficient_data")
+        self.assertIsNone(report["sas"]["unavailable_samples"])
+        self.assertIsNone(report["sas"]["exact_unavailability_s"])
+        self.assertEqual(report["max_observation_gap_s"], 10.0)
+
+    def test_probe_bounds_and_planned_unavailability(self) -> None:
+        probes = []
+        for i, available in enumerate((True, False, False, True)):
+            probes.append({
+                "sequence": i + 1,
+                "start_monotonic_s": 10.0 + i,
+                "end_monotonic_s": 10.1 + i,
+                "endpoint_available": available,
+                "sas_available": available,
+                "planned_transition": not available,
+            })
+        report = evidence.availability_summary(
+            probes, 10.0, 14.0, probe_interval=1.0, min_observations=3,
+        )
+        sas = report["sas"]
+        self.assertEqual(sas["status"], "unavailability_observed")
+        self.assertEqual(sas["unexpected_unavailable_samples"], 0)
+        self.assertAlmostEqual(sas["episodes"][0]["lower_bound_s"], 0.9)
+        self.assertAlmostEqual(sas["episodes"][0]["upper_bound_s"], 3.1)
+        self.assertFalse(bench.has_system_observation([], [], [], probes))
+
+        available = evidence.availability_summary(
+            [dict(p, endpoint_available=True, sas_available=True) for p in probes],
+            10.0, 14.0, probe_interval=1.0, min_observations=3,
+        )
+        self.assertEqual(available["sas"]["status"], "no_failure_observed")
+        self.assertIsNone(available["sas"]["exact_unavailability_s"])
+
+    def test_independent_probe_observes_stopped_instance(self) -> None:
+        run = self.make_run()
+        inst = self.instance(run, "A")
+        inst.retired = True
+        inst.stopped = True
+        client = Mock()
+        client.get.side_effect = httpx.ConnectError("stopped")
+        client.post.side_effect = httpx.ConnectError("stopped")
+        row = run.availability_once("A", client)
+        self.assertFalse(row["endpoint_available"])
+        self.assertFalse(row["sas_available"])
+        self.assertTrue(row["planned_transition"])
+        self.assertEqual(inst.tasks, 0)
+
+    def pair(self) -> list[dict]:
+        runs = []
+        for condition, value in (("selective", 2.0), ("joint", 5.0)):
+            runs.append({
+                "repeat": 1,
+                "condition": condition,
+                "run_id": condition,
+                "seed": 1042,
+                "status": "completed",
+                "pairing_sha256": "same",
+                "image_id": "image",
+                "commit": "commit",
+                "intervention": {
+                    "restarted_instances": 1 if condition == "selective" else 3,
+                    "operational_recovery_s": value,
+                    "metric_states": {"operational_recovery_s": "observed"},
+                    "logical_agents": {
+                        a: {
+                            "successful_sas_requests": 10,
+                            "observation_status": "sufficient",
+                        }
+                        for a in ("A", "B")
+                    },
+                },
+            })
+        return runs
+
+    @staticmethod
+    def metric(rows: list[dict], name: str) -> dict:
+        return next(r for r in rows if r["metric"] == name)
+
+    def test_paired_comparison_eligibility(self) -> None:
+        runs = self.pair()
+        rows = evidence.compare_runs(runs)
+        row = self.metric(rows, "operational_recovery_s")
+        self.assertTrue(row["eligible"])
+        self.assertEqual(row["joint_minus_selective"], 3.0)
+        self.assertEqual(row["block_id"], "r001")
+
+        runs[1]["pairing_sha256"] = "different"
+        rows = evidence.compare_runs(runs)
+        row = self.metric(rows, "operational_recovery_s")
+        self.assertFalse(row["eligible"])
+        self.assertIn("pairing_sha256_mismatch", row["ineligibility_reason"])
+        self.assertIsNone(row["joint_minus_selective"])
+
+    def test_inconclusive_pair_excludes_observation_metrics(self) -> None:
+        runs = self.pair()
+        runs[1]["status"] = "inconclusive"
+        rows = evidence.compare_runs(runs)
+        row = self.metric(rows, "A.successful_sas_requests")
+        self.assertFalse(row["eligible"])
+        self.assertEqual(row["joint"], 10)
+        self.assertIn("joint:inconclusive_run", row["ineligibility_reason"])
+
+    def test_partial_and_censored_metrics_are_not_compared(self) -> None:
+        runs = self.pair()
+        runs[1]["status"] = "system_timeout"
+        runs[1]["intervention"]["metric_states"]["operational_recovery_s"] = "censored"
+        rows = evidence.compare_runs(runs)
+        row = self.metric(rows, "operational_recovery_s")
+        self.assertFalse(row["eligible"])
+        self.assertEqual(row["joint_measurement"], "censored")
+        self.assertIsNone(row["joint_minus_selective"])
+        reliability = self.metric(rows, "system_failure")
+        self.assertTrue(reliability["eligible"])
+        self.assertEqual(reliability["joint"], 1)
+
+
+class ReviewReplacementTests(ReplacementTests):
+    def test_recovery_precedes_post_validation(self) -> None:
+        run, _ = self._intervene("selective")
+        c = run.intervention["per_agent"]["C"]
+        m = c["milestones"]
+        self.assertLessEqual(
+            m["population_recovered"]["monotonic_s"],
+            m["authorization_recovered"]["monotonic_s"],
+        )
+        self.assertLessEqual(
+            m["authorization_recovered"]["monotonic_s"],
+            m["post_validation_start"]["monotonic_s"],
+        )
+        self.assertLessEqual(
+            run.intervention["operational_recovery_s"],
+            run.intervention["authorization_recovery_s"],
+        )
+        self.assertLessEqual(
+            run.intervention["authorization_recovery_s"],
+            run.intervention["total_procedure_duration_s"],
+        )
+        self.assertEqual(
+            run.intervention["operational_end"],
+            m["authorization_recovered"],
+        )
+        saved = json.loads(
+            (run.directory / "devices_before_intervention.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(saved["C"]["devices"][0]["grant_id"], "grant-C-0")
+
+    def test_selective_preserves_a_and_b_grants(self) -> None:
+        run, _ = self._intervene("selective")
+        self.assertEqual(run.intervention["preserved_instances"], ["A", "B"])
+        for a in ("A", "B"):
+            logical = run.intervention["logical_agents"][a]
+            self.assertEqual(logical["restarts"], 0)
+            self.assertEqual(logical["grants_preserved"], 2)
+            self.assertEqual(logical["grants_reestablished"], 0)
+            self.assertFalse(logical["profile_change_required"])
+
+    def test_joint_observes_same_logical_group(self) -> None:
+        run, _ = self._intervene("joint")
+        self.assertEqual(run.intervention["preserved_instances"], [])
+        self.assertEqual(run.intervention["comparison_group"], ["A", "B"])
+        for a in ("A", "B"):
+            logical = run.intervention["logical_agents"][a]
+            self.assertTrue(logical["restarted"])
+            self.assertFalse(logical["profile_change_required"])
+            self.assertEqual(logical["grants_preserved"], 0)
+            self.assertEqual(logical["grants_reestablished"], 2)
+            self.assertEqual(logical["devices_reauthorized"], 2)
 
 
 if __name__ == "__main__":

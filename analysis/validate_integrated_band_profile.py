@@ -94,16 +94,48 @@ def validate(path: Path) -> dict[str, Any]:
                         expected_kind = "individual" if row.get("item_count") == 1 else "batch"
                         require(row.get("latency_kind") == expected_kind,
                                 f"{key}: invalid latency classification")
-            if run.get("status") != "incomplete":
-                phases = [p["phase"] for p in run.get("phases", [])]
+            phases = [p["phase"] for p in run.get("phases", [])]
+            if run.get("status") in ("completed", "completed_with_violations",
+                                     "completed_with_failures", "inconclusive"):
                 require(phases == list(PHASES), f"{key}: incomplete or reordered phases")
+            else:
+                require(phases == list(PHASES[:len(phases)]),
+                        f"{key}: invalid phase sequence")
+            if "plan_sha256" in run:
+                require(run["plan_sha256"] == manifest.get("plan_sha256"),
+                        f"{key}: run plan mismatch")
+            if "availability.jsonl" in sums or run.get("plan_sha256"):
+                require("availability.jsonl" in sums,
+                        f"{key}: missing checksum for availability")
+                availability_path = run_dir / "availability.jsonl"
+                if availability_path.is_file():
+                    for row in read_jsonl(availability_path):
+                        inst = instances.get(row.get("instance_id"))
+                        require(
+                            row.get("run_id") == run["run_id"]
+                            and inst is not None
+                            and inst["agent"] == row.get("agent"),
+                            f"{key}: invalid availability association",
+                        )
+            require("run.json" in sums, f"{key}: missing checksum for run.json")
         require(seen == scheduled, "not all scheduled runs are recorded")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         errors.append(f"{type(exc).__name__}: {exc}")
 
+    statuses = [o.get("status") for o in outcomes]
+    if any(s in ("system_failed", "system_timeout", "completed_with_violations",
+                 "completed_with_failures") for s in statuses):
+        functional = "violations_observed"
+    elif not statuses or any(s not in ("completed", "inconclusive") for s in statuses):
+        functional = "incomplete"
+    elif any(s == "inconclusive" for s in statuses):
+        functional = "inconclusive"
+    else:
+        functional = "success"
     return {
         "attempt": str(path),
         "integrity": "fail" if errors else "pass",
+        "functional_outcome": functional,
         "errors": errors,
         "outcomes": outcomes,
     }

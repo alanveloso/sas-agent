@@ -48,7 +48,16 @@ from common import (  # noqa: E402
     wait_thermal_gate,
 )
 from integrated_band_profile_evidence import (  # noqa: E402
+    METRIC_DEFINITIONS,
+    RESUME_POLICY,
+    SYSTEM_FAILURES,
+    TERMINAL_STATUSES,
     Recorder,
+    availability_summary,
+    compare_devices,
+    duration,
+    metric_observation,
+    resume_eligible,
     assess_continuity,
     atomic_json,
     checksums,
@@ -152,12 +161,47 @@ class RunTimeout(TimeoutError):
     pass
 
 
+class SystemTimeout(TimeoutError):
+    pass
+
+
+class InfrastructureTimeout(TimeoutError):
+    pass
+
+
+def classify_failure(exc: BaseException) -> str:
+    if isinstance(exc, KeyboardInterrupt):
+        return "interrupted"
+    if isinstance(exc, (SystemTimeout, httpx.TimeoutException)):
+        return "system_timeout"
+    if isinstance(exc, (InfrastructureTimeout, subprocess.TimeoutExpired)):
+        return "infrastructure_timeout"
+    if isinstance(exc, PreparationError):
+        return "preparation"
+    if isinstance(exc, SystemFailure):
+        return "measured_system"
+    if isinstance(exc, RunTimeout):
+        # The predefined experimental time budget expired. Retain this outcome
+        # rather than automatically replacing it with another attempt.
+        return "system_timeout"
+    if isinstance(exc, TimeoutError):
+        return "infrastructure_timeout"
+    return "harness"
+
+
+def preparation_failure(message: str, exc: BaseException) -> Exception:
+    if isinstance(exc, (subprocess.TimeoutExpired, InfrastructureTimeout)):
+        return InfrastructureTimeout(message)
+    return PreparationError(message)
+
+
 @dataclass
 class Device:
     index: int
     serial: str
     role: str = "population"
     cbsd_id: str | None = None
+    registered_id: str | None = None
     grant_id: str | None = None
     state: str = "UNREGISTERED"
     active: bool = False
@@ -190,6 +234,8 @@ class Instance:
     baseline_container: dict[str, Any] = field(default_factory=dict)
     lock: Any = field(default_factory=lambda: threading.Condition(threading.RLock()))
     probe_wakeup: Any = field(default_factory=threading.Event)
+    transition_complete: bool = False
+    reported_expirations: set[str] = field(default_factory=set)
 
     @property
     def agent(self) -> str:
@@ -408,6 +454,38 @@ def container_configuration(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def has_system_observation(
+    requests: list[dict[str, Any]],
+    checks: list[dict[str, Any]],
+    failures: list[dict[str, Any]],
+    availability: list[dict[str, Any]],
+) -> bool:
+    """Identify recorded evidence of a failure in the evaluated system."""
+    for r in requests:
+        if r.get("deadline_violation_count"):
+            return True
+        if not r.get("sent", True):
+            continue
+        if r.get("success") or r.get("expected_rejection"):
+            continue
+        if r.get("planned_unavailable_probe") and r.get("error_type") == "transport":
+            continue
+        if r.get("purpose") == "state_preparation":
+            # Administrative preparation errors are classified by the exception
+            # raised during provisioning.
+            continue
+        return True
+    if any(c.get("status") == "fail" and c.get("attribution") != "harness" for c in checks):
+        return True
+    if any(f.get("category") in SYSTEM_FAILURES for f in failures):
+        return True
+    return any(
+        not p.get("planned_transition")
+        and (p.get("endpoint_available") is False or p.get("sas_available") is False)
+        for p in availability
+    )
+
+
 class IntegratedRun:
     def __init__(
         self,
@@ -456,6 +534,10 @@ class IntegratedRun:
         self.power = common_power(profiles)
         self.deadline = time.perf_counter() + config["run_timeout_sec"]
         self.deadline_reported = False
+        self.availability_threads: list[threading.Thread] = []
+        self.availability_stop = threading.Event()
+        self.procedure: dict[str, dict[str, Any]] = {}
+        self.provenance: dict[str, Any] = {}
 
     # ---------- infrastructure ----------
 
@@ -502,9 +584,19 @@ class IntegratedRun:
                 except BaseException as exc:  # noqa: BLE001
                     errors.append(exc)
             if errors:
-                for extra in errors[1:]:
-                    self.rec.failure("harness", f"parallel operation: {type(extra).__name__}: {extra}")
-                raise errors[0]
+                # Preserve a measured-system failure even if another parallel task
+                # failed for a retryable reason.
+                primary = next(
+                    (e for e in errors if classify_failure(e) in SYSTEM_FAILURES),
+                    errors[0],
+                )
+                for extra in errors:
+                    if extra is not primary:
+                        self.rec.failure(
+                            classify_failure(extra),
+                            f"parallel operation: {type(extra).__name__}: {extra}",
+                        )
+                raise primary
             return results
 
     def new_instance(self, agent: str, generation: int) -> Instance:
@@ -746,8 +838,10 @@ class IntegratedRun:
             )
             for d, response in zip(chunk, responses):
                 if response["response"]["responseCode"] == 0 and response.get("cbsdId"):
-                    d.cbsd_id = response["cbsdId"]
-                    d.state = "REGISTERED"
+                    with inst.lock:
+                        d.cbsd_id = response["cbsdId"]
+                        d.registered_id = response["cbsdId"]
+                        d.state = "REGISTERED"
                     if "first_sas" not in inst.timing:
                         inst.timing["first_sas"] = {
                             "timestamp_utc": row["timestamp_utc"],
@@ -766,24 +860,26 @@ class IntegratedRun:
             responses, row = self.request(
                 inst, "grant", [self.grant_item(inst, d) for d in chunk], purpose=purpose
             )
-            for d, response in zip(chunk, responses):
-                if response["response"]["responseCode"] != 0:
-                    continue
-                interval = response.get("heartbeatInterval")
-                expire = parse_time(response.get("grantExpireTime"))
-                if not response.get("grantId") or not interval or interval <= 0 or expire is None:
-                    self.rec.failure("measured_system", "grant response lacks authorization fields",
-                                     inst, request_id=row["sequence"])
-                    if response.get("grantId"):
-                        d.grant_id = response["grantId"]
-                        d.active = True
-                    continue
-                d.grant_id = response["grantId"]
-                d.active = True
-                d.state = "GRANTED"
-                d.heartbeat_interval = float(interval)
-                d.grant_expire = expire
-                d.transmit_expire = None
+            with inst.lock:
+                for d, response in zip(chunk, responses):
+                    if response["response"]["responseCode"] != 0:
+                        continue
+                    interval = response.get("heartbeatInterval")
+                    expire = parse_time(response.get("grantExpireTime"))
+                    if not response.get("grantId") or not interval or interval <= 0 or expire is None:
+                        self.rec.failure("measured_system", "grant response lacks authorization fields",
+                                         inst, request_id=row["sequence"])
+                        if response.get("grantId"):
+                            d.grant_id = response["grantId"]
+                            d.active = True
+                            d.state = "INVALID_RESPONSE"
+                        continue
+                    d.grant_id = response["grantId"]
+                    d.active = True
+                    d.state = "GRANTED"
+                    d.heartbeat_interval = float(interval)
+                    d.grant_expire = expire
+                    d.transmit_expire = None
 
     def heartbeat(self, inst: Instance, devices: list[Device], purpose: str,
                   *, initial: bool = False) -> dict[str, Any]:
@@ -1011,6 +1107,36 @@ class IntegratedRun:
             d.next_due = None
         return row
 
+    def record_expired_devices(self, inst: Instance, reason: str) -> None:
+        """Record expirations that occurred without a subsequent Heartbeat request."""
+        now = datetime.now(timezone.utc)
+        expired = []
+        with inst.lock:
+            for d in inst.devices.values():
+                if not d.active or not d.grant_id:
+                    continue
+                violations = [
+                    name for name, value in (
+                        ("transmit_expire", d.transmit_expire),
+                        ("grant_expire", d.grant_expire),
+                    )
+                    if value is not None and now >= value
+                ]
+                if violations and d.grant_id not in inst.reported_expirations:
+                    inst.reported_expirations.add(d.grant_id)
+                    expired.append({
+                        "index": d.index,
+                        "role": d.role,
+                        "grant_id": d.grant_id,
+                        "violations": violations,
+                    })
+        if expired:
+            self.rec.failure(
+                "measured_system", "authorization expired without a successful renewal",
+                inst, reason=reason, devices=expired,
+                deadline_violation_count=len(expired),
+            )
+
     def quiesce(self, inst: Instance) -> None:
         with inst.lock:
             inst.admission = False
@@ -1023,8 +1149,9 @@ class IntegratedRun:
             while inst.tasks:
                 remaining = end - time.perf_counter()
                 if remaining <= 0:
-                    raise RunTimeout(f"timeout draining requests for {inst.agent}")
+                    raise SystemTimeout(f"timeout draining requests for {inst.agent}")
                 inst.lock.wait(timeout=remaining)
+        self.record_expired_devices(inst, "before_planned_withdrawal")
 
     # ---------- provisioning and snapshots ----------
 
@@ -1042,7 +1169,9 @@ class IntegratedRun:
         try:
             self.docker.create_volume(r)
         except Exception as exc:
-            raise PreparationError(f"state preparation failed for {inst.agent}: {exc}") from exc
+            raise preparation_failure(
+                f"state preparation failed for {inst.agent}: {exc}", exc
+            ) from exc
         inst.timing["state_preparation_s"] = time.perf_counter() - prep
 
         use_file = inst.profile.delivery == "BAND_PROFILE_FILE"
@@ -1065,7 +1194,9 @@ class IntegratedRun:
         try:
             inst.container_id = self.docker_start(spec)
         except Exception as exc:
-            raise PreparationError(f"container start failed for {inst.agent}: {exc}") from exc
+            raise preparation_failure(
+                f"container start failed for {inst.agent}: {exc}", exc
+            ) from exc
         inst.timing["container_create_start_s"] = time.perf_counter() - t
 
         trace: dict[str, Any] = {}
@@ -1073,7 +1204,7 @@ class IntegratedRun:
             f"{inst.base}/ready", self.ctx, self.config["ready_timeout_sec"], trace=trace
         )
         if not ok:
-            raise SystemFailure(f"{inst.agent} authenticated readiness failed: {error}")
+            raise SystemTimeout(f"{inst.agent} authenticated readiness timed out: {error}")
         inst.timing["ready"] = stamp()
         inst.timing["readiness_s"] = inst.timing["ready"]["monotonic_s"] - start["monotonic_s"]
         inst.timing["readiness_polls"] = polls
@@ -1147,20 +1278,19 @@ class IntegratedRun:
                 extra={"admin_path": path},
             )
             if not row.get("success"):
-                raise PreparationError(f"{inst.agent}: administrative preparation failed: {path}")
+                message = f"{inst.agent}: administrative preparation failed: {path}"
+                if row.get("error_type") == "timeout":
+                    raise SystemTimeout(message)
+                if row.get("http_status") is not None and int(row["http_status"]) >= 500:
+                    raise SystemFailure(message)
+                raise PreparationError(message)
         inst.timing["admin_preparation_s"] = time.perf_counter() - t
-
-        if r.generation == 1:
-            previous = next(
-                i for i in self.all_instances
-                if i.agent == inst.agent and i.resource.generation == 0
-            )
-            self.verify_previous_state_absent(previous, inst)
 
         population_start = time.perf_counter()
         population = [d for d in inst.devices.values() if d.role == "population"]
         self.register(inst, population, "population")
         self.grant(inst, population, "population")
+        inst.timing["population_granted"] = stamp()
         active = [d for d in population if d.active and d.grant_id]
         initial_chunks = chunked(active, self.config["heartbeat_batch_size"])
 
@@ -1170,11 +1300,36 @@ class IntegratedRun:
                 self.heartbeat(inst, chunk, "initial_heartbeat", initial=True)
 
         self.parallel(activate, list(range(self.config["heartbeat_workers"])))
+        inst.timing["authorization_complete"] = stamp()
         inst.timing["population_s"] = time.perf_counter() - population_start
+        if r.generation == 1:
+            # Save recovery state before auxiliary registration and later validation.
+            inst.timing["recovery_snapshot"] = {
+                **inst.identity(),
+                **inst.timing["authorization_complete"],
+                "devices": self.device_snapshot(inst),
+            }
+            inst.transition_complete = True
         self.start_heartbeats(inst)
+
+        if r.generation == 1:
+            # Verify isolation from previous state after recording population recovery.
+            previous = next(
+                i for i in self.all_instances
+                if i.agent == inst.agent and i.resource.generation == 0
+            )
+            self.verify_previous_state_absent(previous, inst)
 
         auxiliary = [inst.devices[-1], inst.devices[-2], inst.devices[-3]]
         self.register(inst, auxiliary, "auxiliary_registration")
+        if "recovery_snapshot" in inst.timing:
+            auxiliary_state = [
+                d for d in self.device_snapshot(inst) if d["role"] != "population"
+            ]
+            inst.timing["recovery_snapshot"]["devices"] = [
+                d for d in inst.timing["recovery_snapshot"]["devices"]
+                if d["role"] == "population"
+            ] + auxiliary_state
 
         counts = self.counts(inst)
         inst.timing["provisioned"] = stamp()
@@ -1216,8 +1371,52 @@ class IntegratedRun:
                 "authorized": sum(d.active and d.state == "AUTHORIZED" for d in pop),
             }
 
-    def snapshot(self, inst: Instance, label: str) -> dict[str, Any]:
+    @staticmethod
+    def device_snapshot(inst: Instance) -> list[dict[str, Any]]:
+        """Capture explicit logical-to-server identifiers while holding the instance lock."""
+        now = datetime.now(timezone.utc)
+        records = []
         with inst.lock:
+            for d in inst.devices.values():
+                active = bool(d.active and d.grant_id)
+                authorized = bool(
+                    active and d.state == "AUTHORIZED"
+                    and d.grant_expire is not None and d.grant_expire > now
+                    and d.transmit_expire is not None and d.transmit_expire > now
+                )
+                if authorized:
+                    authorization = "AUTHORIZED"
+                elif active and d.state == "AUTHORIZED":
+                    authorization = "EXPIRED"
+                elif active:
+                    authorization = "PENDING_HEARTBEAT"
+                else:
+                    authorization = "NOT_AUTHORIZED"
+                records.append({
+                    "index": d.index,
+                    "serial": d.serial,
+                    "role": d.role,
+                    "cbsd_id": d.cbsd_id,
+                    "recorded_cbsd_id": d.registered_id or d.cbsd_id,
+                    "grant_id": d.grant_id,
+                    "grant_state": "ACTIVE" if active else (
+                        d.state if d.grant_id else "NONE"
+                    ),
+                    "authorization_state": authorization,
+                    "device_state": d.state,
+                    "instance_id": inst.resource.instance_id,
+                    "generation": inst.resource.generation,
+                    "grant_expire": d.grant_expire.isoformat() if d.grant_expire else None,
+                    "transmit_expire": (
+                        d.transmit_expire.isoformat() if d.transmit_expire else None
+                    ),
+                })
+        return records
+
+    def snapshot(self, inst: Instance, label: str) -> dict[str, Any]:
+        snapshot_start = stamp()
+        with inst.lock:
+            devices = self.device_snapshot(inst)
             pop = [d for d in inst.devices.values() if d.role == "population"]
             registrations = sorted(d.cbsd_id for d in pop if d.cbsd_id)
             grants = {str(d.grant_id): d.cbsd_id for d in pop if d.active and d.grant_id}
@@ -1229,15 +1428,18 @@ class IntegratedRun:
                 }
                 for d in pop if d.active and d.grant_id
             }
+            counts = self.counts(inst)
+            admission = inst.admission
         result: dict[str, Any] = {
             **inst.identity(),
             "label": label,
-            **stamp(),
+            **snapshot_start,
+            "devices": devices,
             "registrations": registrations,
             "grants": grants,
             "deadlines": deadlines,
-            "counts": self.counts(inst),
-            "admission_open": inst.admission,
+            "counts": counts,
+            "admission_open": admission,
             "container_id": None,
             "running": False,
             "persisted": None,
@@ -1263,8 +1465,12 @@ class IntegratedRun:
                     db = self.read_db(inst)
                     if db is not None:
                         population_ids = {
-                            f"ibp_fcc/{d.serial}" for d in inst.devices.values()
-                            if d.role == "population"
+                            d["recorded_cbsd_id"] for d in devices
+                            if d["role"] == "population" and d["recorded_cbsd_id"]
+                        }
+                        auxiliary_ids = {
+                            d["recorded_cbsd_id"] for d in devices
+                            if d["role"] != "population" and d["recorded_cbsd_id"]
                         }
                         result["persisted"] = {
                             "registrations": sorted(
@@ -1274,6 +1480,18 @@ class IntegratedRun:
                                 g: c for g, c in db["grants"].items() if c in population_ids
                             },
                         }
+                        result["persisted_auxiliary"] = {
+                            "registrations": sorted(
+                                c for c in db["registrations"] if c in auxiliary_ids
+                            ),
+                            "grants": {
+                                g: c for g, c in db["grants"].items() if c in auxiliary_ids
+                            },
+                        }
+                        result["persisted_unmapped_registrations"] = sorted(
+                            c for c in db["registrations"]
+                            if c not in population_ids and c not in auxiliary_ids
+                        )
                         result["persisted_total_registrations"] = len(db["registrations"])
                         result["persisted_total_active_grants"] = len(db["grants"])
                         result["persisted_grant_details"] = {
@@ -1283,6 +1501,11 @@ class IntegratedRun:
         except Exception as exc:  # noqa: BLE001
             self.rec.failure("harness", f"container snapshot failed: {type(exc).__name__}: {exc}", inst)
             result["snapshot_error"] = str(exc)
+        result["end"] = stamp()
+        result["consistency"] = (
+            "client state captured under one lock; SQLite captured in a separate read-only "
+            "transaction; the two captures are not mutually atomic"
+        )
         self.rec.event("state_snapshot", inst, snapshot=result)
         return result
 
@@ -1455,7 +1678,7 @@ class IntegratedRun:
             if inst is changed:
                 self.expect(
                     "isolation:deregistered_identity_absent", inst, "spectrumInquiry",
-                    self.inquiry_item(inst, f"ibp_fcc/{d.serial}"), 103,
+                    self.inquiry_item(inst, str(d.registered_id)), 103,
                 )
             else:
                 self.expect(
@@ -1493,12 +1716,18 @@ class IntegratedRun:
     # ---------- intervention ----------
 
     def verify_previous_state_absent(self, old: Instance, new: Instance) -> None:
+        baseline = (self.intervention.get("before") or {}).get(old.agent) or {}
         previous = next(
-            (d for d in old.devices.values() if d.role == "population"), None
+            (
+                d for d in baseline.get("devices", [])
+                if d["role"] == "population" and d["cbsd_id"]
+            ),
+            None,
         )
-        saved = old.timing.get("retired_identity")
-        if not saved and previous is not None:
-            saved = {"cbsd_id": previous.cbsd_id, "grant_id": previous.grant_id}
+        saved = (
+            {"cbsd_id": previous["cbsd_id"], "grant_id": previous["grant_id"]}
+            if previous is not None else None
+        )
         if not saved or not saved.get("cbsd_id"):
             self.rec.check(
                 "replacement:previous_identity_available", True, False, None,
@@ -1529,12 +1758,26 @@ class IntegratedRun:
             "deregistered_devices": 0,
             "unresolved_registrations": [],
         }
+        self.procedure.setdefault(inst.agent, {})["withdrawal"] = result
         self.quiesce(inst)
         self.rec.event("admission_suspended", inst, mechanism="external_harness_gate")
 
         with inst.lock:
             devices = list(inst.devices.values())
-            active = [d for d in devices if d.active and d.grant_id]
+            drained = {
+                **inst.identity(),
+                **stamp(),
+                "devices": self.device_snapshot(inst),
+            }
+            atomic_json(
+                self.directory / f"withdrawal_{inst.resource.instance_id}.json", drained
+            )
+            # Include grants whose last Heartbeat response was invalid: the server
+            # may still hold them, and planned withdrawal must relinquish them.
+            active = [
+                d for d in devices
+                if d.grant_id and (d.active or d.state == "INVALID_RESPONSE")
+            ]
             representative = next(
                 (d for d in devices if d.role == "population" and d.cbsd_id), None
             )
@@ -1544,6 +1787,7 @@ class IntegratedRun:
                     "grant_id": representative.grant_id,
                 }
 
+        result["grant_release_start"] = stamp()
         for chunk in chunked(active, self.config["batch_size"]):
             responses, _ = self.request(
                 inst, "relinquishment",
@@ -1565,6 +1809,7 @@ class IntegratedRun:
                             d.transmit_expire.isoformat() if d.transmit_expire else None
                         ),
                     })
+        result["grant_release_end"] = stamp()
         self.rec.event(
             "grants_relinquished", inst,
             relinquished=result["relinquished_grants"],
@@ -1587,6 +1832,7 @@ class IntegratedRun:
                 else:
                     result["unresolved_registrations"].append(d.cbsd_id)
 
+        result["deregistration_end"] = stamp()
         self.rec.check(
             "replacement:grants_handled_before_stop", [], result["unresolved_grants"],
             not result["unresolved_grants"], instance=inst, attribution="combined",
@@ -1632,13 +1878,134 @@ class IntegratedRun:
         )
         if not stopped or row.get("success"):
             raise SystemFailure(f"{inst.agent}: old endpoint was not confirmed unavailable")
+        result["withdrawal_end"] = stamp()
         return result
+
+    def availability_once(self, agent: str, client: Any) -> dict[str, Any]:
+        """Probe a logical agent independently of its instance's worker threads."""
+        with self.lock:
+            inst = self.current[agent]
+
+        def planned() -> bool:
+            return bool(
+                inst.retired
+                or (inst.resource.generation == 1 and not inst.transition_complete)
+            )
+
+        planned_before = planned()
+        with inst.lock:
+            cbsd = next(
+                (
+                    d.cbsd_id for d in inst.devices.values()
+                    if d.role == "population" and d.cbsd_id
+                ),
+                None,
+            )
+        start = stamp()
+        endpoint_available = False
+        sas_available: bool | None = None
+        endpoint_status = None
+        sas_status = None
+        sas_code = None
+        endpoint_error = None
+        sas_error = None
+        try:
+            resp = client.get(f"{inst.base}/ready")
+            endpoint_status = resp.status_code
+            endpoint_available = endpoint_status == 200
+        except httpx.HTTPError as exc:
+            endpoint_error = f"{type(exc).__name__}: {exc}"
+
+        if cbsd:
+            try:
+                resp = client.post(
+                    f"{inst.base}/v1.2/spectrumInquiry",
+                    json={"spectrumInquiryRequest": [self.inquiry_item(inst, cbsd)]},
+                )
+                sas_status = resp.status_code
+                body = resp.json() if resp.content else None
+                entries = body.get("spectrumInquiryResponse") if isinstance(body, dict) else None
+                if (
+                    isinstance(entries, list) and len(entries) == 1
+                    and isinstance(entries[0], dict)
+                    and isinstance(entries[0].get("response"), dict)
+                ):
+                    sas_code = entries[0]["response"].get("responseCode")
+                sas_available = sas_status == 200 and sas_code == 0
+            except (httpx.HTTPError, ValueError) as exc:
+                sas_error = f"{type(exc).__name__}: {exc}"
+                sas_available = False
+        else:
+            # No registered population device exists yet on the replacement.
+            # This is recorded separately from an observed SAS rejection.
+            sas_available = False
+            sas_error = "no_registered_population_device"
+        end = stamp()
+        return self.rec.append("availability", {
+            **inst.identity(),
+            "endpoint": inst.base,
+            "sent": True,
+            "start_utc": start["timestamp_utc"],
+            "start_monotonic_s": start["monotonic_s"],
+            "end_monotonic_s": end["monotonic_s"],
+            "endpoint_available": endpoint_available,
+            "endpoint_http_status": endpoint_status,
+            "endpoint_error": endpoint_error,
+            "sas_available": sas_available,
+            "sas_http_status": sas_status,
+            "sas_response_code": sas_code,
+            "sas_error": sas_error,
+            "sas_cbsd_id": cbsd,
+            "planned_transition": planned_before or planned(),
+        })
+
+    def _availability_loop(self, agent: str) -> None:
+        try:
+            timeout = min(self.config["request_timeout_sec"], 2.0)
+            with httpx.Client(
+                verify=self.ctx, timeout=timeout, trust_env=False,
+            ) as client:
+                while not self.availability_stop.is_set() and not self.stop_event.is_set():
+                    self.availability_once(agent, client)
+                    self.availability_stop.wait(self.config["probe_interval_sec"])
+        except Exception as exc:  # noqa: BLE001
+            self.rec.failure(
+                "harness", f"availability probe {agent}: {type(exc).__name__}: {exc}"
+            )
+
+    def start_availability(self) -> None:
+        for agent in AGENTS:
+            thread = threading.Thread(
+                target=self._availability_loop, args=(agent,),
+                name=f"ibp-availability-{self.run_id}-{agent}", daemon=True,
+            )
+            self.availability_threads.append(thread)
+            thread.start()
+
+    def stop_availability(self) -> None:
+        self.availability_stop.set()
+        for thread in self.availability_threads:
+            thread.join(timeout=2 * min(self.config["request_timeout_sec"], 2.0) + 1)
 
     def intervene(self) -> None:
         condition = self.item["condition"]
         affected = ["C"] if condition == "selective" else list(AGENTS)
         unaffected = [a for a in AGENTS if a not in affected]
-        before = {a: self.snapshot(self.current[a], "before_intervention") for a in AGENTS}
+        before = {
+            a: copy.deepcopy(self.snapshot(self.current[a], "before_intervention"))
+            for a in AGENTS
+        }
+        # Persist the baseline before any withdrawal changes device state.
+        atomic_json(self.directory / "devices_before_intervention.json", {
+            a: {
+                "instance_id": before[a]["instance_id"],
+                "generation": before[a]["generation"],
+                "timestamp_utc": before[a]["timestamp_utc"],
+                "monotonic_s": before[a]["monotonic_s"],
+                "devices": before[a]["devices"],
+            }
+            for a in AGENTS
+        })
         old = dict(self.current)
 
         start = stamp()
@@ -1647,81 +2014,49 @@ class IntegratedRun:
             "start": start,
             "affected_instances": affected,
             "unaffected_instances": unaffected,
+            "profile_change_required": ["C"],
+            "profile_unchanged": ["A", "B"],
+            "preserved_instances": [],
+            "restarted_instance_ids": [],
             "before": before,
             "status": "incomplete",
         }
         self.rec.event("intervention_start", affected_instances=affected)
-        # Start valid SAS probes immediately on instances that remain in service.
+        self.start_availability()
         for agent in unaffected:
             old[agent].probe_wakeup.set()
 
         def replace(agent: str) -> dict[str, Any]:
             previous = old[agent]
+            procedure = self.procedure.setdefault(agent, {})
+            procedure["start"] = stamp()
             withdrawal = self.retire(previous)
             replacement = self.new_instance(agent, 1)
+            procedure["replacement_instance_id"] = replacement.resource.instance_id
             self.provision(replacement)
-            recovered = stamp()
-            self.enforce(replacement)
+            procedure["provisioning_end"] = replacement.timing.get("provisioned") or stamp()
+            procedure["post_validation_start"] = stamp()
+            try:
+                self.enforce(replacement)
+            finally:
+                procedure["post_validation_end"] = stamp()
+            procedure["end"] = stamp()
             return {
                 "agent": agent,
                 "withdrawal": withdrawal,
-                "recovered": recovered,
                 "replacement_instance_id": replacement.resource.instance_id,
             }
 
-        results = self.parallel(replace, affected)
-        end = stamp()
-        self.intervention["end"] = end
-        self.intervention["intervention_duration_s"] = end["monotonic_s"] - start["monotonic_s"]
-        self.intervention["replacement_duration_s"] = (
-            end["monotonic_s"] - start["monotonic_s"]
-        )
+        try:
+            results = self.parallel(replace, affected)
+        finally:
+            end = stamp()
+            self.intervention["end"] = end
+            self.build_intervention_metrics(old, before, completed=False)
 
-        per_agent: dict[str, Any] = {}
-        for result in results:
-            a = result["agent"]
-            new = self.current[a]
-            previous = old[a]
-            before_grants = before[a]["grants"]
-            restored = 0
-            for index, d in new.devices.items():
-                if d.role != "population" or not d.active:
-                    continue
-                prior = previous.devices[index]
-                # Serials identify the same logical device across fresh registrations.
-                if prior.serial == d.serial and index in self._previously_granted(before[a], previous):
-                    restored += 1
-            ready = new.timing.get("ready")
-            first = new.timing.get("first_sas")
-            stopped = result["withdrawal"]["stopped"]["monotonic_s"]
-            closed = result["withdrawal"]["admission_closed"]["monotonic_s"]
-            per_agent[a] = {
-                **result,
-                "affected_devices": before[a]["counts"]["registered"],
-                "grants_to_reestablish": len(before_grants),
-                "grants_reestablished": restored,
-                "endpoint_unavailability_s": (
-                    ready["monotonic_s"] - stopped if ready else None
-                ),
-                "admission_to_first_sas_s": (
-                    first["monotonic_s"] - closed if first else None
-                ),
-                "service_interruption_s": result["recovered"]["monotonic_s"] - closed,
-                "recovery_s": result["recovered"]["monotonic_s"] - start["monotonic_s"],
-            }
-
+        self.build_intervention_metrics(old, before, completed=True)
         after = {a: self.snapshot(self.current[a], "after_intervention") for a in AGENTS}
-        self.intervention.update({
-            "after": after,
-            "per_agent": per_agent,
-            "restarted_instances": len(results),
-            "affected_devices": sum(v["affected_devices"] for v in per_agent.values()),
-            "grants_to_reestablish": sum(v["grants_to_reestablish"] for v in per_agent.values()),
-            "grants_reestablished": sum(v["grants_reestablished"] for v in per_agent.values()),
-            "recovery_s": max(v["recovery_s"] for v in per_agent.values()),
-            "unaffected_downtime_s": None,
-            "status": "completed",
-        })
+        self.intervention.update({"after": after, "status": "completed"})
 
         for a in affected:
             previous, new = old[a], self.current[a]
@@ -1758,17 +2093,14 @@ class IntegratedRun:
             "replacement:policy_changed",
             {"old_frequency_code": 300, "new_frequency_code": 0},
             observed,
-            (
-                len(checks) == 2
-                and all(c["status"] == "pass" for c in checks)
-            ),
+            len(checks) == 2 and all(c["status"] == "pass" for c in checks),
             instance=c_new, attribution="band_profile",
         )
 
-        # If the actual intervention was too short, collect additional observations
-        # separately. These do not retroactively prove continuity during replacement.
-        extension_start = time.perf_counter()
-        extension_end = extension_start + self.config["observation_timeout_sec"]
+        # Additional observations are separate and do not retroactively prove
+        # continuity during the operational replacement window.
+        operational_end = self.intervention["operational_end"]
+        extension_end = time.perf_counter() + self.config["observation_timeout_sec"]
         while time.perf_counter() < extension_end:
             rows = self.rec.snapshot("requests")
             enough = True
@@ -1776,7 +2108,7 @@ class IntegratedRun:
                 iid = self.current[a].resource.instance_id
                 n = sum(
                     r.get("instance_id") == iid and r.get("success")
-                    and within(r, start["monotonic_s"], end["monotonic_s"])
+                    and within(r, start["monotonic_s"], operational_end["monotonic_s"])
                     for r in rows
                 )
                 if n < self.config["min_observations"]:
@@ -1791,21 +2123,441 @@ class IntegratedRun:
                 break
             self.stop_event.wait(0.1)
         self.intervention["supplemental_observation_end"] = stamp()
-        self.rec.event("intervention_end", intervention_duration_s=
-                       self.intervention["intervention_duration_s"])
+        self.rec.event(
+            "intervention_end",
+            total_procedure_duration_s=self.intervention.get("total_procedure_duration_s"),
+        )
         atomic_json(self.directory / "intervention.json", self.intervention)
 
+    def build_intervention_metrics(
+        self, old: dict[str, Instance], before: dict[str, Any], *, completed: bool,
+    ) -> None:
+        """Build complete or partial intervention metrics from recorded milestones."""
+        start = self.intervention["start"]
+        end = self.intervention["end"]
+        affected = self.intervention["affected_instances"]
+        per_agent: dict[str, Any] = {}
+        logical: dict[str, Any] = {}
+
+        for a in AGENTS:
+            previous = old[a]
+            current = self.current[a]
+            restarted = previous.retired or current is not previous
+            if a not in affected:
+                state = compare_devices(before[a], {
+                    **current.identity(),
+                    "devices": self.device_snapshot(current),
+                })
+                logical[a] = {
+                    "profile_change_required": a == "C",
+                    "restarted": False,
+                    "preserved": True,
+                    "restarts": 0,
+                    "original_instance_id": previous.resource.instance_id,
+                    "current_instance_id": current.resource.instance_id,
+                    "planned_service_interruption_s": 0.0,
+                    "operational_recovery_s": 0.0,
+                    "authorization_recovery_s": 0.0,
+                    "recovery_basis": "preserved; no recovery procedure required",
+                    "metric_states": {
+                        "planned_service_interruption_s": "observed",
+                        "operational_recovery_s": "observed",
+                        "authorization_recovery_s": "observed",
+                    },
+                }
+                self._set_device_metrics(logical[a], state)
+                continue
+
+            procedure = self.procedure.get(a, {})
+            withdrawal = procedure.get("withdrawal") or {}
+            replacement = current if current is not previous else None
+            timing = replacement.timing if replacement is not None else {}
+            recovery_snapshot = timing.get("recovery_snapshot")
+            if recovery_snapshot is None and replacement is not None:
+                recovery_snapshot = {
+                    **replacement.identity(),
+                    "devices": self.device_snapshot(replacement),
+                }
+            state = compare_devices(before[a], recovery_snapshot)
+            population = (state or {}).get("population")
+
+            operational = None
+            authorized = None
+            if population is not None and timing.get("population_granted"):
+                if (
+                    population["registrations_reestablished"] == population["registered_before"]
+                    and population["grants_reestablished"] == population["active_grants_before"]
+                ):
+                    operational = timing["population_granted"]
+            if population is not None and timing.get("authorization_complete"):
+                if population["devices_not_reauthorized"] == 0:
+                    authorized = timing["authorization_complete"]
+
+            validation_start = procedure.get("post_validation_start")
+            validation_end = procedure.get("post_validation_end")
+            milestones = {
+                "intervention_start": start,
+                "admission_suspended": withdrawal.get("admission_closed"),
+                "grant_release_start": withdrawal.get("grant_release_start"),
+                "grant_release_end": withdrawal.get("grant_release_end"),
+                "deregistration_end": withdrawal.get("deregistration_end"),
+                "previous_stopped": withdrawal.get("stopped"),
+                "replacement_provisioning_start": timing.get("start"),
+                "authenticated_readiness": timing.get("ready"),
+                "first_valid_sas": timing.get("first_sas"),
+                "population_recovered": operational,
+                "authorization_recovered": authorized,
+                "post_validation_start": validation_start,
+                "post_validation_end": validation_end,
+                "procedure_end": procedure.get("end"),
+            }
+            values = {
+                "withdrawal_duration_s": duration(
+                    withdrawal.get("admission_closed"), withdrawal.get("stopped")
+                ),
+                "provisioning_duration_s": duration(
+                    timing.get("start"), procedure.get("provisioning_end")
+                ),
+                "operational_recovery_s": duration(start, operational),
+                "authorization_recovery_s": duration(start, authorized),
+                "post_replacement_validation_s": (
+                    duration(validation_start, validation_end)
+                    if procedure.get("end") else None
+                ),
+                "total_procedure_duration_s": duration(start, procedure.get("end")),
+                "planned_service_interruption_s": duration(
+                    withdrawal.get("admission_closed"), authorized
+                ),
+            }
+            metric_states = {}
+            censored = {}
+            origins = {
+                "withdrawal_duration_s": withdrawal.get("admission_closed"),
+                "provisioning_duration_s": timing.get("start"),
+                "operational_recovery_s": start,
+                "authorization_recovery_s": start,
+                "post_replacement_validation_s": validation_start,
+                "total_procedure_duration_s": start,
+                "planned_service_interruption_s": withdrawal.get("admission_closed"),
+            }
+            for name, value in values.items():
+                if value is not None:
+                    metric_states[name] = "observed"
+                elif origins[name] is not None:
+                    metric_states[name] = "censored"
+                    censored[name] = {
+                        "lower_bound_s": duration(origins[name], end),
+                        "censored_at": end,
+                    }
+                else:
+                    metric_states[name] = "missing"
+
+            entry = {
+                "agent": a,
+                "withdrawal": withdrawal,
+                "replacement_instance_id": (
+                    replacement.resource.instance_id if replacement is not None else None
+                ),
+                "milestones": milestones,
+                **values,
+                "metric_states": metric_states,
+                "censored_metrics": censored,
+                "endpoint_unavailability_s": duration(
+                    withdrawal.get("stopped"), timing.get("ready")
+                ),
+                "admission_to_first_sas_s": duration(
+                    withdrawal.get("admission_closed"), timing.get("first_sas")
+                ),
+            }
+            self._set_device_metrics(entry, state)
+            entry["affected_devices"] = (
+                population["registered_before"] if population is not None else None
+            )
+            entry["grants_to_reestablish"] = (
+                population["active_grants_before"] if population is not None else None
+            )
+            per_agent[a] = entry
+            logical[a] = {
+                "profile_change_required": a == "C",
+                "restarted": bool(restarted),
+                "preserved": False,
+                "restarts": int(bool(replacement and replacement.container_id)),
+                "original_instance_id": previous.resource.instance_id,
+                "current_instance_id": current.resource.instance_id,
+                "recovery_basis": "replacement with fresh state",
+                **values,
+                "metric_states": dict(metric_states),
+                "censored_metrics": censored,
+            }
+            self._set_device_metrics(logical[a], state)
+            if state is not None and not timing.get("recovery_snapshot"):
+                for name in (
+                    "registrations_preserved", "grants_preserved",
+                    "registrations_reestablished", "grants_reestablished",
+                    "devices_reauthorized", "devices_not_reauthorized",
+                ):
+                    logical[a]["metric_states"][name] = "partial"
+
+        def aggregate_time(name: str) -> tuple[float | None, str]:
+            values = [per_agent[a][name] for a in affected]
+            if all(v is not None for v in values):
+                return max(values), "observed"
+            if any(per_agent[a]["metric_states"][name] == "censored" for a in affected):
+                return None, "censored"
+            return None, "missing"
+
+        aggregate: dict[str, Any] = {}
+        states: dict[str, str] = {}
+        for name in (
+            "operational_recovery_s", "authorization_recovery_s",
+            "total_procedure_duration_s",
+        ):
+            aggregate[name], states[name] = aggregate_time(name)
+
+        # These intervals do not necessarily share a common origin. Report the
+        # longest individual duration, and retain every instance's own value.
+        for name in ("withdrawal_duration_s", "provisioning_duration_s"):
+            aggregate[name], states[name] = aggregate_time(name)
+
+        validation_starts = [
+            per_agent[a]["milestones"]["post_validation_start"] for a in affected
+        ]
+        validation_ends = [
+            per_agent[a]["milestones"]["post_validation_end"] for a in affected
+        ]
+        if all(
+            per_agent[a]["post_replacement_validation_s"] is not None for a in affected
+        ):
+            aggregate["post_replacement_validation_s"] = (
+                max(v["monotonic_s"] for v in validation_ends)
+                - min(v["monotonic_s"] for v in validation_starts)
+            )
+            states["post_replacement_validation_s"] = "observed"
+        else:
+            aggregate["post_replacement_validation_s"] = None
+            states["post_replacement_validation_s"] = (
+                "censored" if any(validation_starts) else "missing"
+            )
+
+        for name in (
+            "affected_devices", "grants_to_reestablish", "grants_reestablished",
+            "registrations_reestablished", "devices_reauthorized",
+            "devices_not_reauthorized",
+        ):
+            values = [per_agent[a].get(name) for a in affected]
+            aggregate[name] = (
+                sum(values) if all(v is not None for v in values) else None
+            )
+            states[name] = "observed" if aggregate[name] is not None else "missing"
+            if not completed and aggregate[name] is not None and name not in (
+                "affected_devices", "grants_to_reestablish"
+            ):
+                states[name] = "partial"
+
+        authorization_ends = [
+            per_agent[a]["milestones"]["authorization_recovered"] for a in affected
+        ]
+        if all(v is not None for v in authorization_ends):
+            operational_end = max(authorization_ends, key=lambda v: v["monotonic_s"])
+        else:
+            operational_end = end
+
+        restarted_ids = [
+            logical[a]["current_instance_id"] for a in AGENTS if logical[a]["restarts"]
+        ]
+        preserved = [a for a in AGENTS if logical[a]["preserved"]]
+        self.intervention.update({
+            **aggregate,
+            "metric_states": {
+                **states,
+                "restarted_instances": "observed",
+            },
+            "per_agent": per_agent,
+            "logical_agents": logical,
+            "comparison_group": ["A", "B"],
+            "restarted_instances": len(restarted_ids),
+            "restarted_instance_ids": restarted_ids,
+            "preserved_instances": preserved,
+            "operational_end": operational_end,
+        })
+
     @staticmethod
-    def _previously_granted(before: dict[str, Any], previous: Instance) -> set[int]:
-        owners = set(before["grants"].values())
-        saved = before.get("grant_device_indices")
-        if saved is not None:
-            return set(saved)
-        # Deregistration clears cbsd_id; reconstruct deterministic registration IDs.
-        return {
-            index for index, d in previous.devices.items()
-            if d.role == "population" and f"ibp_fcc/{d.serial}" in owners
-        }
+    def _set_device_metrics(target: dict[str, Any], state: dict[str, Any] | None) -> None:
+        population = (state or {}).get("population") or {}
+        for name in (
+            "registered_before", "authorized_before", "active_grants_before",
+            "registrations_preserved", "grants_preserved",
+            "registrations_reestablished", "grants_reestablished",
+            "devices_reauthorized", "devices_not_reauthorized",
+            "devices_requiring_reauthorization", "authorizations_preserved",
+        ):
+            target[name] = population.get(name)
+        target["device_comparison"] = state
+
+    def finalize_logical_metrics(self, final: dict[str, Any] | None = None) -> None:
+        """Attach comparable observations for every logical agent, including partial runs."""
+        if not self.intervention or "logical_agents" not in self.intervention:
+            return
+        requests = self.rec.snapshot("requests")
+        probes = self.rec.snapshot("availability")
+        expiration_failures = [
+            f for f in self.rec.snapshot("failures")
+            if f.get("deadline_violation_count") and f.get("devices")
+        ]
+        start = self.intervention["start"]["monotonic_s"]
+        end = self.intervention["operational_end"]["monotonic_s"]
+
+        roles: dict[tuple[str, str], str] = {}
+        serial_roles: dict[tuple[str, str], str] = {}
+        for inst in self.all_instances:
+            with inst.lock:
+                for d in inst.devices.values():
+                    serial_roles[(inst.resource.instance_id, d.serial)] = (
+                        "population" if d.role == "population" else "auxiliary"
+                    )
+                    cid = d.registered_id or d.cbsd_id
+                    if cid:
+                        roles[(inst.resource.instance_id, cid)] = (
+                            "population" if d.role == "population" else "auxiliary"
+                        )
+
+        for a, logical in self.intervention["logical_agents"].items():
+            if final is not None and logical["preserved"] and a in final:
+                self._set_device_metrics(
+                    logical, compare_devices(self.intervention["before"][a], final[a])
+                )
+                report = self.continuity.get(a)
+                if report and report["status"] == "fail":
+                    # A preserved instance that lost service did not demonstrate
+                    # uninterrupted operation; do not report structural zero recovery.
+                    for name in ("operational_recovery_s", "authorization_recovery_s"):
+                        logical[name] = None
+                        logical["metric_states"][name] = "missing"
+                    logical["recovery_basis"] = "preserved instance showed continuity failure"
+
+            selected = [
+                r for r in requests
+                if r.get("agent") == a and within(r, start, end)
+                and r.get("operation") in (
+                    "registration", "spectrumInquiry", "grant", "heartbeat",
+                    "relinquishment", "deregistration",
+                )
+            ]
+            groups: dict[str, list[dict[str, Any]]] = {
+                "population": [], "auxiliary": [], "other": [],
+            }
+            for r in selected:
+                kinds = set()
+                for item in r.get("request_items", []):
+                    if r.get("operation") == "registration":
+                        kinds.add(serial_roles.get(
+                            (r["instance_id"], str(item.get("cbsdSerialNumber"))), "other"
+                        ))
+                    else:
+                        kinds.add(roles.get(
+                            (r["instance_id"], str(item.get("cbsdId"))), "other"
+                        ))
+                group = next(iter(kinds)) if len(kinds) == 1 else "other"
+                groups[group].append(r)
+
+            def summarize(group: list[dict[str, Any]]) -> dict[str, Any]:
+                planned = [
+                    r for r in group
+                    if r.get("planned_unavailable_probe")
+                    and r.get("error_type") == "transport"
+                ]
+                expected = [r for r in group if r.get("expected_rejection")]
+                failed = [
+                    r for r in group
+                    if not r.get("success") and not r.get("expected_rejection")
+                    and r not in planned
+                ]
+                return {
+                    "successful_sas_requests": sum(bool(r.get("success")) for r in group),
+                    "failed_sas_requests": len(failed),
+                    "expected_rejections": len(expected),
+                    "planned_unavailable_requests": len(planned),
+                    "heartbeats": sum(
+                        int(r.get("item_count", 0))
+                        for r in group if r.get("operation") == "heartbeat"
+                    ),
+                    "successful_heartbeats": sum(
+                        int(r.get("success_count", 0))
+                        for r in group if r.get("operation") == "heartbeat"
+                    ),
+                    "deadline_violations": sum(
+                        int(r.get("deadline_violation_count", 0)) for r in group
+                    ),
+                }
+
+            availability = availability_summary(
+                [p for p in probes if p.get("agent") == a],
+                start, end,
+                probe_interval=self.config["probe_interval_sec"],
+                min_observations=self.config["min_observations"],
+            )
+            population = summarize(groups["population"])
+            expiration_violations = sum(
+                1
+                for f in expiration_failures
+                if f.get("agent") == a and start <= f["monotonic_s"] <= end
+                for d in f.get("devices", [])
+                if d.get("role") == "population"
+            )
+            if not selected:
+                # No request was observed; retain null rather than implying a measured zero.
+                population = {k: None for k in population}
+            if expiration_violations:
+                population["deadline_violations"] = (
+                    (population["deadline_violations"] or 0) + expiration_violations
+                )
+            logical.update(population)
+            logical["auxiliary_requests"] = summarize(groups["auxiliary"])
+            logical["other_requests"] = summarize(groups["other"])
+            logical["availability"] = availability
+            logical["temporal_coverage_fraction"] = availability["temporal_coverage_fraction"]
+            sufficient = (
+                availability["endpoint"]["sufficient_observations"]
+                and availability["sas"]["sufficient_observations"]
+            )
+            logical["observation_status"] = "sufficient" if sufficient else "insufficient_data"
+            logical["authorization_observation"] = {
+                "successful_population_heartbeats_during": population["successful_heartbeats"],
+                "authorizations_preserved": logical.get("authorizations_preserved"),
+                "devices_reauthorized": logical.get("devices_reauthorized"),
+                "devices_not_reauthorized": logical.get("devices_not_reauthorized"),
+            }
+            logical["observation_window"] = {
+                "start": self.intervention["start"],
+                "end": self.intervention["operational_end"],
+            }
+
+        group_rows = []
+        for a in AGENTS:
+            logical = self.intervention["logical_agents"][a]
+            group_rows.append({
+                "run_id": self.run_id,
+                "repeat": self.item["repeat"],
+                "condition": self.item["condition"],
+                "agent": a,
+                "comparison_group": a in ("A", "B"),
+                **{
+                    k: logical.get(k) for k in (
+                        "profile_change_required", "restarted", "preserved", "restarts",
+                        "registrations_preserved", "grants_preserved",
+                        "registrations_reestablished", "grants_reestablished",
+                        "devices_requiring_reauthorization", "devices_reauthorized",
+                        "devices_not_reauthorized", "planned_service_interruption_s",
+                        "operational_recovery_s", "authorization_recovery_s",
+                        "successful_sas_requests", "failed_sas_requests", "heartbeats",
+                        "deadline_violations", "temporal_coverage_fraction",
+                        "observation_status",
+                    )
+                },
+                "endpoint_availability": logical["availability"]["endpoint"]["status"],
+                "sas_availability": logical["availability"]["sas"]["status"],
+            })
+        write_csv(self.directory / "logical_agents.csv", group_rows)
 
     # ---------- telemetry ----------
 
@@ -1885,13 +2637,14 @@ class IntegratedRun:
         status = "incomplete"
         failure_class = None
         error = None
+        external_interruption = False
         try:
             try:
                 self.network = self.docker.create_network()
             except PreparationError:
                 raise
             except Exception as exc:
-                raise PreparationError(f"network preparation failed: {exc}") from exc
+                raise preparation_failure(f"network preparation failed: {exc}", exc) from exc
             for port in sorted({self.resources[f"{a}{g}"].port for a in AGENTS for g in (0, 1)}):
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
                     try:
@@ -1934,10 +2687,15 @@ class IntegratedRun:
                     a: self.snapshot(self.current[a], "final_continuity") for a in AGENTS
                 }
                 requests = self.rec.snapshot("requests")
+                self.stop_availability()
                 windows = {
                     "before": (concurrent_start, self.intervention["start"]["monotonic_s"]),
                     "during": (
                         self.intervention["start"]["monotonic_s"],
+                        self.intervention["operational_end"]["monotonic_s"],
+                    ),
+                    "post_validation": (
+                        self.intervention["operational_end"]["monotonic_s"],
                         self.intervention["end"]["monotonic_s"],
                     ),
                     "after": (continuity_start, continuity_end),
@@ -1947,7 +2705,9 @@ class IntegratedRun:
                         before=self.intervention["before"][a],
                         after=final[a],
                         requests=requests,
-                        windows=windows,
+                        windows={
+                            name: windows[name] for name in ("before", "during", "after")
+                        },
                         min_observations=self.config["min_observations"],
                     )
                     self.continuity[a] = report
@@ -1987,63 +2747,75 @@ class IntegratedRun:
                             })
                 write_csv(self.directory / "intervention_windows.csv", window_rows)
 
-                unaffected_failures = []
-                for a in self.intervention["unaffected_instances"]:
-                    unaffected_failures.extend(self.continuity[a]["failures"])
-                self.intervention["unaffected_impact"] = {
-                    a: {
-                        "status": report["status"],
-                        "failures": report["failures"],
-                        "grants_preserved": report["grants_preserved"],
-                        "registrations_preserved": report["registrations_preserved"],
-                    }
-                    for a, report in self.continuity.items()
-                }
-                unaffected_agents = self.intervention["unaffected_instances"]
-                if (
-                    unaffected_agents and not unaffected_failures
-                    and all(
-                        self.continuity.get(a, {}).get("status") == "pass"
-                        for a in unaffected_agents
+                self.finalize_logical_metrics(final)
+                for a in ("A", "B"):
+                    logical = self.intervention["logical_agents"][a]
+                    availability = logical["availability"]
+                    unexpected = sum(
+                        availability[d]["unexpected_unavailable_samples"] or 0
+                        for d in ("endpoint", "sas")
                     )
-                ):
-                    self.intervention["unaffected_downtime_s"] = 0.0
-                else:
-                    # Exact downtime cannot be inferred from discrete failed requests.
-                    self.intervention["unaffected_downtime_s"] = None
-                self.intervention["unaffected_downtime_definition"] = (
-                    "0 means continuity checks passed without observed failure; null means "
-                    "a failure occurred, observations were insufficient, or there were no "
-                    "unaffected instances"
-                )
+                    self.rec.check(
+                        "continuity:independent_availability",
+                        {"unexpected_unavailable_samples": 0,
+                         "minimum_probes": self.config["min_observations"]},
+                        {
+                            "endpoint": availability["endpoint"]["status"],
+                            "sas": availability["sas"]["status"],
+                            "probes": availability["probes"],
+                            "unexpected_unavailable_samples": unexpected,
+                        },
+                        False if unexpected else (
+                            True if logical["observation_status"] == "sufficient" else None
+                        ),
+                        instance=self.current[a], attribution="combined",
+                        request_ids=availability["request_ids"],
+                    )
+                self.intervention["unchanged_profile_impact"] = {
+                    a: {
+                        "preserved": self.intervention["logical_agents"][a]["preserved"],
+                        "restarted": self.intervention["logical_agents"][a]["restarted"],
+                        "grants_preserved": self.intervention["logical_agents"][a]["grants_preserved"],
+                        "grants_reestablished": self.intervention["logical_agents"][a]["grants_reestablished"],
+                        "registrations_preserved": self.intervention["logical_agents"][a]["registrations_preserved"],
+                        "planned_service_interruption_s": self.intervention["logical_agents"][a]["planned_service_interruption_s"],
+                        "availability": self.intervention["logical_agents"][a]["availability"],
+                    }
+                    for a in ("A", "B")
+                }
                 for a in AGENTS:
                     inst = self.current[a]
                     self.rec.check(
                         "continuity:final_instance_running", True, final[a].get("running"),
-                        bool(final[a].get("running")), instance=inst,
+                        None if final[a].get("snapshot_error") and not final[a].get("running")
+                        else bool(final[a].get("running")),
+                        instance=inst,
                         attribution="execution_infrastructure",
                     )
             status = "completed"
         except KeyboardInterrupt:
             status, failure_class, error = "incomplete", "interrupted", "KeyboardInterrupt"
             self.rec.failure("interrupted", error)
+            external_interruption = True
         except Exception as exc:  # noqa: BLE001
-            if isinstance(exc, PreparationError):
-                failure_class = "preparation"
-            elif isinstance(exc, (RunTimeout, TimeoutError, subprocess.TimeoutExpired)):
-                failure_class = "timeout"
-            elif isinstance(exc, SystemFailure):
-                failure_class = "measured_system"
-            else:
-                failure_class = "harness"
+            failure_class = classify_failure(exc)
             error = f"{type(exc).__name__}: {exc}"
-            status = "incomplete"
+            status = {
+                "measured_system": "system_failed",
+                "system_timeout": "system_timeout",
+            }.get(failure_class, "incomplete")
             self.rec.failure(failure_class, error, traceback=traceback.format_exc())
         finally:
+            failure_phase = (
+                self.rec.phase if status != "completed" else None
+            )
             with self.rec.lock:
                 self.rec.phase = "cleanup"
             self.stop_event.set()
-            threads = [t for i in self.all_instances for t in i.threads]
+            self.availability_stop.set()
+            threads = [
+                t for i in self.all_instances for t in i.threads
+            ] + list(self.availability_threads)
             if self.sampler is not None:
                 threads.append(self.sampler)
             for thread in threads:
@@ -2051,6 +2823,12 @@ class IntegratedRun:
             alive = [t.name for t in threads if t.is_alive()]
             if alive:
                 self.rec.failure("cleanup", f"worker threads still running: {alive}")
+            for inst in self.all_instances:
+                if not inst.retired:
+                    self.record_expired_devices(inst, "end_of_run")
+            if self.intervention and "logical_agents" in self.intervention:
+                if not (self.directory / "logical_agents.csv").exists():
+                    self.finalize_logical_metrics()
             for inst in self.all_instances:
                 self.save_logs(inst)
             cleanup_errors = self.docker.cleanup()
@@ -2072,20 +2850,36 @@ class IntegratedRun:
                 and r.get("error_type") == "transport"
             )
         ]
-        deadline_violations = sum(int(r.get("deadline_violation_count", 0)) for r in requests)
+        deadline_violations = (
+            sum(int(r.get("deadline_violation_count", 0)) for r in requests)
+            + sum(int(f.get("deadline_violation_count", 0)) for f in failures)
+        )
+        observed_system_failure = has_system_observation(
+            requests, checks, failures, self.rec.snapshot("availability")
+        )
         if status == "completed":
             if (
                 failures or unexpected or deadline_violations
                 or any(c["status"] == "fail" for c in checks)
             ):
-                status = "completed_with_failures"
-                failure_class = failure_class or (
-                    "cleanup" if cleanup_errors and not unexpected
-                    and not any(c["status"] == "fail" for c in checks)
-                    else "measured_system"
-                )
+                status = "completed_with_violations"
+                if observed_system_failure:
+                    failure_class = "measured_system"
+                elif cleanup_errors or any(f.get("category") == "cleanup" for f in failures):
+                    failure_class = "cleanup"
+                else:
+                    failure_class = "harness"
             elif any(c["status"] == "inconclusive" for c in checks):
                 status = "inconclusive"
+        elif status == "incomplete" and observed_system_failure:
+            # Preserve an already observed system failure even if a later
+            # interruption or harness error ended the run.
+            status = "system_failed"
+            self.rec.event(
+                "failure_reclassified", original_failure_class=failure_class,
+                reason="measured-system failure was recorded before termination",
+            )
+            failure_class = "measured_system"
 
         metrics = request_metrics(requests)
         write_csv(self.directory / "metrics.csv", metrics)
@@ -2143,13 +2937,46 @@ class IntegratedRun:
             for i in instances
         ])
         ended = stamp()
+        completed_phases = [
+            p["phase"] for p in self.phase_records if p["status"] == "completed"
+        ]
+        unavailable_metrics = []
+        for name in (
+            "restarted_instances", "affected_devices", "grants_to_reestablish",
+            "grants_reestablished", "withdrawal_duration_s", "provisioning_duration_s",
+            "operational_recovery_s", "authorization_recovery_s",
+            "post_replacement_validation_s", "total_procedure_duration_s",
+        ):
+            if self.intervention.get(name) is None:
+                unavailable_metrics.append({
+                    "metric": name,
+                    "state": (self.intervention.get("metric_states") or {}).get(
+                        name, "missing"
+                    ),
+                    "reason": error or "metric was not observed",
+                })
+        for a in AGENTS:
+            logical = (self.intervention.get("logical_agents") or {}).get(a) or {}
+            if logical.get("observation_status") != "sufficient":
+                unavailable_metrics.append({
+                    "metric": f"{a}.availability",
+                    "state": "partial" if logical.get("availability", {}).get("probes") else "missing",
+                    "reason": "insufficient independent availability observations",
+                })
         result = {
             "experiment_id": EXPERIMENT,
             "run_id": self.run_id,
             **self.item,
+            **self.provenance,
             "status": status,
             "failure_class": failure_class,
             "error": error,
+            "completed_phases": completed_phases,
+            "failed_phase": failure_phase,
+            "not_completed_phases": [p for p in PHASES if p not in completed_phases],
+            "observed_system_failure": observed_system_failure,
+            "external_interruption": external_interruption,
+            "unavailable_metrics": unavailable_metrics,
             "start": started,
             "end": ended,
             "duration_s": ended["monotonic_s"] - started["monotonic_s"],
@@ -2166,6 +2993,7 @@ class IntegratedRun:
             "cleanup_errors": cleanup_errors,
             "directory": str(self.directory),
         }
+        result["resume_eligible"] = resume_eligible(result)
         if self.intervention:
             atomic_json(self.directory / "intervention.json", self.intervention)
         atomic_json(self.directory / "run.json", result)
@@ -2261,6 +3089,8 @@ def make_plan(config: dict[str, Any]) -> tuple[dict[str, ProfileSpec], dict[str,
         "schedule": build_schedule(config),
         "phases": list(PHASES),
         "attribution": ATTRIBUTION,
+        "metric_definitions": METRIC_DEFINITIONS,
+        "resume_policy": RESUME_POLICY,
     }
     return profiles, plan
 
@@ -2298,7 +3128,8 @@ RUN_FIELDS = [
     "failure_class", "error", "duration_s", "checks_passed", "checks_failed",
     "checks_inconclusive", "unexpected_requests", "deadline_violations",
     "restarted_instances", "affected_devices", "grants_to_reestablish",
-    "grants_reestablished", "intervention_duration_s", "recovery_s", "directory",
+    "grants_reestablished", "operational_recovery_s", "authorization_recovery_s",
+    "total_procedure_duration_s", "failed_phase", "resume_eligible", "directory",
 ]
 
 
@@ -2310,20 +3141,126 @@ def run_row(run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def previous_completed(out: Path, plan_hash: str) -> dict[str, dict[str, Any]]:
-    completed: dict[str, dict[str, Any]] = {}
+def recover_unfinished_run(directory: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+    """Finalize evidence left by a process that stopped before writing run.json."""
+    started_path = directory / "started.json"
+    if not started_path.is_file():
+        raise PreparationError(f"cannot identify unfinished run: {directory}")
+    started = json.loads(started_path.read_text(encoding="utf-8"))
+    streams: dict[str, list[dict[str, Any]]] = {}
+    truncated = []
+    for name in ("requests", "events", "telemetry", "checks", "failures", "availability"):
+        path = directory / f"{name}.jsonl"
+        rows = []
+        if path.is_file():
+            with path.open(encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        truncated.append(name)
+        streams[name] = rows
+
+    instances: dict[str, dict[str, Any]] = {}
+    phases: dict[str, dict[str, Any]] = {}
+    for rows in streams.values():
+        for row in rows:
+            iid = row.get("instance_id")
+            if iid and iid not in instances:
+                instances[iid] = {
+                    "instance_id": iid,
+                    "agent": row.get("agent"),
+                    "profile_id": row.get("profile_id"),
+                    "generation": row.get("generation"),
+                }
+    for event in streams["events"]:
+        if event.get("event") == "phase_start":
+            phases[event["phase_name"]] = {
+                "phase": event["phase_name"], "status": "incomplete",
+            }
+        elif event.get("event") == "phase_end":
+            phases.setdefault(event["phase_name"], {"phase": event["phase_name"]})
+            phases[event["phase_name"]]["status"] = event.get("status")
+
+    observed = has_system_observation(
+        streams["requests"], streams["checks"], streams["failures"],
+        streams["availability"],
+    )
+    failure_class = "measured_system" if observed else "interrupted"
+    status = "system_failed" if observed else "incomplete"
+    if truncated and not observed:
+        # The missing evidence prevents a safe determination; retain the attempt.
+        failure_class = "unknown"
+    completed = [name for name, p in phases.items() if p["status"] == "completed"]
+    run = {
+        **started,
+        "experiment_id": EXPERIMENT,
+        "status": status,
+        "failure_class": failure_class,
+        "error": "process terminated before finalizing the run",
+        "recovered_after_termination": True,
+        "truncated_streams": sorted(set(truncated)),
+        "observed_system_failure": observed,
+        "phases": list(phases.values()),
+        "completed_phases": completed,
+        "failed_phase": next(
+            (name for name, p in phases.items() if p["status"] != "completed"), None
+        ),
+        "not_completed_phases": [p for p in PHASES if p not in completed],
+        "instances": list(instances.values()),
+        "intervention": {},
+        "continuity": {},
+        "unavailable_metrics": [{
+            "metric": "run_summary",
+            "state": "missing",
+            "reason": "process terminated before finalizing the run",
+        }],
+        "cleanup_errors": [],
+        "directory": str(directory),
+        "image_id": started.get("image_id") or (manifest.get("image") or {}).get("id"),
+    }
+    run["resume_eligible"] = resume_eligible(run)
+    atomic_json(directory / "run.json", run)
+    atomic_json(directory / "checksums.json", checksums(directory))
+    return run
+
+
+def attempt_history(out: Path, plan_hash: str) -> list[dict[str, Any]]:
+    history = []
     for manifest_path in sorted(out.glob("attempt_*/manifest.json")):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest.get("plan_sha256") != plan_hash:
             raise PreparationError(
                 f"cannot resume with a different plan: {manifest_path}"
             )
-        for run_path in sorted((manifest_path.parent / "runs").glob("*/run.json")):
-            run = json.loads(run_path.read_text(encoding="utf-8"))
-            # Completed measurements, including unfavorable ones, are not repeated.
-            if run.get("status") in ("completed", "completed_with_failures", "inconclusive"):
-                completed[schedule_key(run)] = run
-    return completed
+        for directory in sorted((manifest_path.parent / "runs").glob("*")):
+            if not directory.is_dir():
+                continue
+            run_path = directory / "run.json"
+            if run_path.is_file():
+                run = json.loads(run_path.read_text(encoding="utf-8"))
+            else:
+                run = recover_unfinished_run(directory, manifest)
+            if run.get("plan_sha256") not in (None, plan_hash):
+                raise PreparationError(f"run belongs to a different plan: {run_path}")
+            history.append(run)
+    return history
+
+
+def previous_completed(out: Path, plan_hash: str) -> dict[str, dict[str, Any]]:
+    """Return retained observations; only explicitly eligible attempts may be repeated."""
+    retained: dict[str, dict[str, Any]] = {}
+    for run in attempt_history(out, plan_hash):
+        key = schedule_key(run)
+        if key in retained:
+            raise PreparationError(
+                f"multiple attempts follow a retained observation for {key}"
+            )
+        if not resume_eligible(run):
+            retained[key] = run
+    return retained
 
 
 def cleanup_previous_attempts(out: Path) -> None:
@@ -2447,13 +3384,8 @@ def execute_campaign(
             "correlation": "UTC",
             "duration": "time.perf_counter (monotonic)",
         },
-        "metric_definitions": {
-            "individual_latency_ms": "HTTP round trip of a request containing one SAS item",
-            "batch_latency_ms": "HTTP round trip of a request containing multiple SAS items",
-            "phase_duration_s": "wall duration of the complete experimental phase",
-            "outliers": "all observations retained",
-            "continuity_windows": "only requests fully contained in each window",
-        },
+        "metric_definitions": METRIC_DEFINITIONS,
+        "resume_policy": RESUME_POLICY,
         "attribution": ATTRIBUTION,
         "runs": [],
     }
@@ -2471,6 +3403,13 @@ def execute_campaign(
 
     try:
         reused: dict[str, dict[str, Any]] = {}
+        previous_attempts = [
+            p for p in out.glob("attempt_*/manifest.json") if p != manifest_path
+        ]
+        if previous_attempts and not args.resume:
+            raise PreparationError(
+                "output directory already contains attempts; use --resume or a new directory"
+            )
         if args.resume:
             reused = previous_completed(out, plan_hash)
             cleanup_previous_attempts(out)
@@ -2522,6 +3461,15 @@ def execute_campaign(
                     raise PreparationError(
                         f"cannot resume with a different code commit: {previous_path}"
                     )
+                previous_scripts = (
+                    previous_manifest.get("environment") or {}
+                ).get("script_hashes")
+                if previous_scripts is not None and previous_scripts != environment.get(
+                    "script_hashes"
+                ):
+                    raise PreparationError(
+                        f"cannot resume with different benchmark scripts: {previous_path}"
+                    )
         manifest.update({
             "environment": environment,
             "image": {
@@ -2552,7 +3500,9 @@ def execute_campaign(
                 if not gate.get("passed"):
                     runs.append({
                         **item, "run_id": run_id, "status": "preparation_failed",
-                        "failure_class": "preparation", "error": "thermal gate timeout",
+                        "failure_class": "infrastructure_timeout",
+                        "error": "thermal gate timeout",
+                        "resume_eligible": True,
                         "directory": None,
                     })
                     preparation_failed = True
@@ -2565,6 +3515,26 @@ def execute_campaign(
                 item=item, directory=run_dir, certs=certs, ctx=ctx,
                 image_id=image_id, run_id=run_id,
             )
+            run.provenance = {
+                "plan_sha256": plan_hash,
+                "pairing_sha256": canonical_hash({
+                    "configuration": config,
+                    "profiles": {
+                        k: p["normalized_sha256"] for k, p in plan["profiles"].items()
+                    },
+                    "seed": item["seed"],
+                    "repeat": item["repeat"],
+                }),
+                "commit": manifest.get("commit"),
+                "attempt": attempt.name,
+            }
+            atomic_json(run_dir / "started.json", {
+                **item,
+                **run.provenance,
+                "run_id": run_id,
+                "image_id": image_id,
+                "start": stamp(),
+            })
             atomic_json(run_dir / "resources.json", {
                 "run_id": run_id,
                 "containers": [r.container for r in resources.values()],
@@ -2575,7 +3545,9 @@ def execute_campaign(
             result = run.execute()
             runs.append(result)
             persist()
-            if result.get("failure_class") == "interrupted":
+            if result.get("failure_class") == "interrupted" or result.get(
+                "external_interruption"
+            ):
                 interrupted = True
                 break
             if result.get("cleanup_errors"):
@@ -2601,13 +3573,57 @@ def execute_campaign(
         manifest["status"] = "interrupted"
     elif preparation_failed:
         manifest["status"] = "preparation_failed"
-    elif manifest["not_run"] or any(r["status"] == "incomplete" for r in runs):
+    elif manifest["not_run"] or any(r["status"] not in TERMINAL_STATUSES for r in runs):
         manifest["status"] = "incomplete"
     elif all(r["status"] == "completed" for r in runs):
         manifest["status"] = "completed"
     else:
-        manifest["status"] = "completed_with_failures"
+        manifest["status"] = "completed_with_violations"
     manifest["finished"] = stamp()
+
+    history = []
+    try:
+        for run in attempt_history(out, plan_hash):
+            history.append({
+                "run_id": run.get("run_id"),
+                "repeat": run.get("repeat"),
+                "condition": run.get("condition"),
+                "status": run.get("status"),
+                "failure_class": run.get("failure_class"),
+                "resume_eligible": resume_eligible(run),
+                "directory": run.get("directory"),
+            })
+    except (PreparationError, OSError, ValueError) as exc:
+        manifest["history_error"] = f"{type(exc).__name__}: {exc}"
+    manifest["attempt_history"] = history
+    write_csv(attempt / "attempt_history.csv", history, fields=[
+        "run_id", "repeat", "condition", "status", "failure_class",
+        "resume_eligible", "directory",
+    ])
+    reliability = {}
+    for condition in config["conditions"]:
+        selected = [r for r in runs if r.get("condition") == condition]
+        observed = [
+            metric_observation(r, "system_failure", "reliability") for r in selected
+        ]
+        values = [o["value"] for o in observed if o["state"] == "observed"]
+        reliability[condition] = {
+            "scheduled": sum(i["condition"] == condition for i in plan["schedule"]),
+            "recorded": len(selected),
+            "system_outcomes_observed": len(values),
+            "system_failures": sum(values) if values else None,
+            "system_failure_fraction": sum(values) / len(values) if values else None,
+            "inconclusive": sum(r.get("status") == "inconclusive" for r in selected),
+            "other_or_incomplete": len(selected) - len(values),
+        }
+    manifest["reliability"] = reliability
+    manifest["cleanup_errors"] = [
+        {"run_id": r.get("run_id"), "errors": r.get("cleanup_errors")}
+        for r in runs
+        if r.get("cleanup_errors")
+        and r.get("directory")
+        and Path(r["directory"]).parent.parent == attempt
+    ]
     persist()
     atomic_json(out / "latest_attempt.json", {
         "attempt": attempt.name,
@@ -2619,7 +3635,14 @@ def execute_campaign(
         return 130
     if preparation_failed:
         return 2
-    return 0 if manifest["status"] == "completed" else 1
+    if manifest["cleanup_errors"]:
+        return 2
+    if manifest["status"] == "completed":
+        return 0
+    if manifest["status"] == "completed_with_violations":
+        # Collection is complete; experimental outcomes are reported separately.
+        return 3
+    return 1
 
 
 if __name__ == "__main__":

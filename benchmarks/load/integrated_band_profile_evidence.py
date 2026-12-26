@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import statistics
 import sys
@@ -87,6 +88,7 @@ class Recorder:
         self.lock = threading.RLock()
         self.rows: dict[str, list[dict[str, Any]]] = {
             "requests": [], "events": [], "telemetry": [], "checks": [], "failures": [],
+            "availability": [],
         }
         self.files = {
             name: (directory / f"{name}.jsonl").open("x", encoding="utf-8")
@@ -261,7 +263,9 @@ def assess_continuity(
             failures.append(f"{field}_unknown")
         elif before.get(field) != after.get(field):
             failures.append(f"{field}_changed")
-    if not after.get("running", False):
+    if after.get("snapshot_error") and not after.get("running", False):
+        failures.append("container_running_unknown")
+    elif not after.get("running", False):
         failures.append("container_not_running")
     for field in ("configuration_sha256", "profile_sha256", "image_id"):
         if before.get(field) is None or after.get(field) is None:
@@ -341,10 +345,16 @@ def assess_continuity(
 
     during = report_windows.get("during", {})
     heartbeat_during = bool(during.get("successful_heartbeat_grant_ids"))
+    observation_errors = sorted({
+        f for f in failures if f.endswith("_unknown")
+    })
+    failures = [f for f in failures if f not in observation_errors]
+    insufficient.extend(observation_errors)
     status = "fail" if failures else ("inconclusive" if insufficient else "pass")
     return {
         "status": status,
         "failures": sorted(set(failures)),
+        "observation_errors": observation_errors,
         "insufficient": insufficient,
         "grants_before": len(before_grants),
         "grants_preserved": len(preserved),
@@ -395,39 +405,415 @@ def checksums(directory: Path) -> dict[str, str]:
     }
 
 
+def _numeric(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+# Metric kinds:
+# - state: fully observed state or count, including runs with other violations
+# - duration: must have been observed through completion
+# - observation: depends on sufficient observations during the intervention
+# - reliability: includes terminal experimental failures
+COMPARISON_METRICS = {
+    "restarted_instances": "state",
+    "affected_devices": "state",
+    "grants_to_reestablish": "state",
+    "grants_reestablished": "state",
+    "withdrawal_duration_s": "duration",
+    "provisioning_duration_s": "duration",
+    "operational_recovery_s": "duration",
+    "authorization_recovery_s": "duration",
+    "post_replacement_validation_s": "duration",
+    "total_procedure_duration_s": "duration",
+    "system_failure": "reliability",
+}
+LOGICAL_COMPARISON_METRICS = {
+    "restarts": "state",
+    "registrations_preserved": "state",
+    "grants_preserved": "state",
+    "registrations_reestablished": "state",
+    "grants_reestablished": "state",
+    "devices_requiring_reauthorization": "state",
+    "devices_reauthorized": "state",
+    "devices_not_reauthorized": "state",
+    "planned_service_interruption_s": "duration",
+    "operational_recovery_s": "duration",
+    "authorization_recovery_s": "duration",
+    "successful_sas_requests": "observation",
+    "failed_sas_requests": "observation",
+    "heartbeats": "observation",
+    "deadline_violations": "observation",
+    "temporal_coverage_fraction": "observation",
+}
+
+
+def metric_observation(run: dict[str, Any], metric: str, kind: str,
+                       agent: str | None = None) -> dict[str, Any]:
+    if not run:
+        return {"value": None, "state": "missing", "reason": "run_missing"}
+    if kind == "reliability":
+        status = run.get("status")
+        if status in ("system_failed", "system_timeout", "completed_with_violations"):
+            if run.get("failure_class") in ("harness", "cleanup", "infrastructure_timeout",
+                                            "preparation", "interrupted") and not run.get(
+                                                "observed_system_failure"):
+                return {"value": None, "state": "missing", "reason": "non_system_failure"}
+            return {"value": 1, "state": "observed", "reason": None}
+        if status == "completed":
+            return {"value": 0, "state": "observed", "reason": None}
+        if status == "inconclusive":
+            return {"value": None, "state": "missing", "reason": "inconclusive_run"}
+        return {"value": None, "state": "missing", "reason": "reliability_not_observed"}
+
+    intervention = run.get("intervention") or {}
+    if agent is None:
+        source = intervention
+    else:
+        source = (intervention.get("logical_agents") or {}).get(agent) or {}
+    value = source.get(metric)
+    censored = (source.get("metric_states") or {}).get(metric)
+    if censored in ("censored", "missing", "not_applicable", "partial"):
+        return {
+            "value": value,
+            "state": censored,
+            "reason": f"metric_{censored}",
+        }
+    if not _numeric(value):
+        return {"value": value, "state": "missing", "reason": "metric_missing"}
+    status = run.get("status")
+    if status not in TERMINAL_STATUSES:
+        return {"value": value, "state": "partial", "reason": "run_not_terminal"}
+    if kind == "duration" and status in ("system_failed", "system_timeout"):
+        # A duration recorded before a later failure can still be complete.
+        if censored != "observed":
+            return {"value": value, "state": "partial", "reason": "duration_not_confirmed"}
+    if kind == "observation":
+        if status == "inconclusive":
+            return {"value": value, "state": "partial", "reason": "inconclusive_run"}
+        if agent is not None and source.get("observation_status") != "sufficient":
+            return {"value": value, "state": "partial", "reason": "insufficient_observations"}
+    return {"value": value, "state": "observed", "reason": None}
+
+
+def pairing_mismatch(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
+    reasons = []
+    if a.get("repeat") != b.get("repeat"):
+        reasons.append("different_block")
+    if a.get("seed") != b.get("seed"):
+        reasons.append("different_seed")
+    for field in ("pairing_sha256", "image_id", "commit"):
+        if not a.get(field) or not b.get(field):
+            reasons.append(f"{field}_missing")
+        elif a.get(field) != b.get(field):
+            reasons.append(f"{field}_mismatch")
+    return reasons
+
+
 def compare_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Paired descriptive differences; retain incomplete and failed runs."""
     blocks: dict[int, dict[str, dict[str, Any]]] = defaultdict(dict)
     for run in runs:
         blocks[int(run["repeat"])][run["condition"]] = run
-    metrics = (
-        "restarted_instances",
-        "affected_devices",
-        "grants_to_reestablish",
-        "grants_reestablished",
-        "intervention_duration_s",
-        "recovery_s",
-        "unaffected_downtime_s",
-    )
+    metrics: list[tuple[str, str, str | None]] = [
+        (name, kind, None) for name, kind in COMPARISON_METRICS.items()
+    ]
+    for agent in ("A", "B"):
+        metrics.extend(
+            (name, kind, agent) for name, kind in LOGICAL_COMPARISON_METRICS.items()
+        )
     out = []
     for repeat, pair in sorted(blocks.items()):
         selective = pair.get("selective", {})
         joint = pair.get("joint", {})
-        for metric in metrics:
-            a = (selective.get("intervention") or {}).get(metric)
-            b = (joint.get("intervention") or {}).get(metric)
+        mismatch = pairing_mismatch(selective, joint) if selective and joint else []
+        for metric, kind, agent in metrics:
+            a = metric_observation(selective, metric, kind, agent)
+            b = metric_observation(joint, metric, kind, agent)
+            reasons = list(mismatch)
+            for condition, observation in (("selective", a), ("joint", b)):
+                if observation["reason"]:
+                    reasons.append(f"{condition}:{observation['reason']}")
+            eligible = not reasons and _numeric(a["value"]) and _numeric(b["value"])
             out.append({
+                "block_id": f"r{repeat:03d}",
                 "repeat": repeat,
-                "metric": metric,
+                "agent": agent,
+                "metric": metric if agent is None else f"{agent}.{metric}",
+                "metric_kind": kind,
                 "selective_run_id": selective.get("run_id"),
                 "joint_run_id": joint.get("run_id"),
                 "selective_status": selective.get("status", "not_run"),
                 "joint_status": joint.get("status", "not_run"),
-                "selective": a,
-                "joint": b,
-                "joint_minus_selective": (
-                    b - a if isinstance(a, (int, float)) and isinstance(b, (int, float))
-                    else None
-                ),
+                "selective": a["value"],
+                "joint": b["value"],
+                "selective_measurement": a["state"],
+                "joint_measurement": b["state"],
+                "eligible": eligible,
+                "ineligibility_reason": ";".join(reasons) if reasons else None,
+                "joint_minus_selective": b["value"] - a["value"] if eligible else None,
             })
     return out
+
+
+METRIC_DEFINITIONS = {
+    "individual_latency_ms": "HTTP round trip of a request containing one SAS item",
+    "batch_latency_ms": "HTTP round trip of a request containing multiple SAS items",
+    "phase_duration_s": "wall duration of the complete experimental phase",
+    "outliers": "all observations retained",
+    "continuity_windows": (
+        "before: concurrent observation; during: intervention start until the last "
+        "replacement completes authorization recovery (or the procedure ends if recovery "
+        "is incomplete); post_validation: end of operational recovery until all post-replacement "
+        "checks finish; after: final continuity observation. Only fully contained requests "
+        "count as window observations; overlapping failures are also detected"
+    ),
+    "withdrawal_duration_s": "admission suspension until the previous container has stopped",
+    "provisioning_duration_s": (
+        "start of replacement provisioning until provisioning, including auxiliary registration, ends"
+    ),
+    "operational_recovery_s": (
+        "intervention start until all previously registered and granted population devices "
+        "have registrations and issued grants on the replacement"
+    ),
+    "authorization_recovery_s": (
+        "intervention start until all previously authorized population devices are authorized "
+        "on the replacement through successful initial Heartbeats"
+    ),
+    "post_replacement_validation_s": (
+        "start to end of enforcement checks after replacement provisioning; excluded from recovery"
+    ),
+    "total_procedure_duration_s": (
+        "intervention start until all replacements and post-replacement validation finish, "
+        "excluding subsequent state snapshots and supplemental observations"
+    ),
+    "parallel_aggregation": (
+        "recovery uses the latest instance recovery timestamp minus the common intervention start; "
+        "post-replacement validation is the span from the first validation start to the last "
+        "validation end; parallel durations are never summed; aggregate withdrawal and "
+        "provisioning durations are the longest corresponding individual durations"
+    ),
+    "planned_service_interruption_s": (
+        "harness-known interval from closing admission until authorization recovery; "
+        "0 for a preserved instance because no withdrawal was performed"
+    ),
+    "observed_unavailability": (
+        "bounds derived from discrete independent probes; absence of observed failures "
+        "does not establish that exact downtime is zero"
+    ),
+    "preserved_vs_reestablished": (
+        "preserved registrations and grants retain the same identifiers on the same instance; "
+        "reestablished registrations and grants are new server records for the same logical device"
+    ),
+    "authorization": (
+        "a device is authorized only after a successful Heartbeat and while both grant and "
+        "transmit expirations remain in the future"
+    ),
+    "missing_values": "unobserved metrics are null; interrupted durations are marked censored",
+}
+
+RETRYABLE_FAILURES = (
+    "preparation", "harness", "interrupted", "infrastructure_timeout",
+)
+SYSTEM_FAILURES = ("measured_system", "system_timeout")
+TERMINAL_STATUSES = (
+    "completed", "completed_with_violations", "inconclusive",
+    "system_failed", "system_timeout",
+)
+RESUME_POLICY = {
+    "retryable_failure_classes": list(RETRYABLE_FAILURES),
+    "retained_statuses": list(TERMINAL_STATUSES),
+    "rule": (
+        "Only preparation failures, harness failures, external interruptions and infrastructure "
+        "timeouts are eligible for a new attempt, provided no measured-system failure was already "
+        "recorded. System failures, system timeouts, violations, inconclusive observations and "
+        "successful runs are retained. All attempts remain in history."
+    ),
+}
+
+
+def resume_eligible(run: dict[str, Any]) -> bool:
+    if run.get("status") in TERMINAL_STATUSES:
+        return False
+    if run.get("observed_system_failure"):
+        return False
+    return run.get("failure_class") in RETRYABLE_FAILURES
+
+
+def duration(start: dict[str, Any] | None, end: dict[str, Any] | None) -> float | None:
+    if not start or not end:
+        return None
+    return end["monotonic_s"] - start["monotonic_s"]
+
+
+def compare_devices(
+    before: dict[str, Any] | None, after: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Compare explicit device snapshots in linear time, separating auxiliary devices."""
+    if before is None or after is None:
+        return None
+    if "devices" not in before or "devices" not in after:
+        return None
+    same_instance = before.get("instance_id") == after.get("instance_id")
+    result: dict[str, Any] = {}
+    for group in ("population", "auxiliary"):
+        def belongs(d: dict[str, Any]) -> bool:
+            return (d["role"] == "population") == (group == "population")
+
+        prior = [d for d in before["devices"] if belongs(d)]
+        current = {
+            (d["index"], d["serial"], d["role"]): d
+            for d in after["devices"] if belongs(d)
+        }
+        counts = {
+            "registered_before": 0,
+            "authorized_before": 0,
+            "active_grants_before": 0,
+            "registrations_preserved": 0,
+            "grants_preserved": 0,
+            "registrations_reestablished": 0,
+            "grants_reestablished": 0,
+            "devices_reauthorized": 0,
+            "devices_not_reauthorized": 0,
+            "devices_requiring_reauthorization": 0,
+            "authorizations_preserved": 0,
+            "registered_after": 0,
+            "active_grants_after": 0,
+            "authorized_after": 0,
+        }
+        not_recovered: list[int] = []
+        for d in current.values():
+            counts["registered_after"] += int(bool(d["cbsd_id"]))
+            counts["active_grants_after"] += int(d["grant_state"] == "ACTIVE")
+            counts["authorized_after"] += int(d["authorization_state"] == "AUTHORIZED")
+        for d in prior:
+            now = current.get((d["index"], d["serial"], d["role"]))
+            registered = bool(d["cbsd_id"])
+            granted = d["grant_state"] == "ACTIVE" and bool(d["grant_id"])
+            authorized = d["authorization_state"] == "AUTHORIZED"
+            counts["registered_before"] += int(registered)
+            counts["active_grants_before"] += int(granted)
+            counts["authorized_before"] += int(authorized)
+            if registered and now and now["cbsd_id"]:
+                if same_instance and now["cbsd_id"] == d["cbsd_id"]:
+                    counts["registrations_preserved"] += 1
+                elif not same_instance:
+                    counts["registrations_reestablished"] += 1
+            if granted and now and now["grant_state"] == "ACTIVE" and now["grant_id"]:
+                if same_instance and now["grant_id"] == d["grant_id"]:
+                    counts["grants_preserved"] += 1
+                elif now["grant_id"] != d["grant_id"]:
+                    counts["grants_reestablished"] += 1
+            if authorized:
+                now_authorized = bool(now and now["authorization_state"] == "AUTHORIZED")
+                if same_instance:
+                    if now_authorized and now["grant_id"] == d["grant_id"]:
+                        counts["authorizations_preserved"] += 1
+                    else:
+                        counts["devices_not_reauthorized"] += 1
+                        not_recovered.append(d["index"])
+                else:
+                    counts["devices_requiring_reauthorization"] += 1
+                    if now_authorized:
+                        counts["devices_reauthorized"] += 1
+                    else:
+                        counts["devices_not_reauthorized"] += 1
+                        not_recovered.append(d["index"])
+        counts["devices_not_reauthorized_indices"] = not_recovered
+        result[group] = counts
+    return result
+
+
+def availability_summary(
+    probes: list[dict[str, Any]],
+    start: float,
+    end: float,
+    *,
+    probe_interval: float,
+    min_observations: int,
+) -> dict[str, Any]:
+    """Summarize discrete probes. Bounds never claim an exact unavailability duration."""
+    selected = sorted(
+        (p for p in probes if within(p, start, end)),
+        key=lambda p: p["start_monotonic_s"],
+    )
+    times = [start] + [
+        (p["start_monotonic_s"] + p["end_monotonic_s"]) / 2.0 for p in selected
+    ] + [end]
+    gaps = [max(0.0, b - a) for a, b in zip(times, times[1:])]
+    result: dict[str, Any] = {
+        "probes": len(selected),
+        "configured_probe_interval_s": probe_interval,
+        "max_observation_gap_s": max(gaps) if gaps else None,
+        "first_observation_offset_s": (
+            selected[0]["start_monotonic_s"] - start if selected else None
+        ),
+        "last_observation_offset_s": (
+            selected[-1]["end_monotonic_s"] - start if selected else None
+        ),
+        "window_duration_s": max(0.0, end - start),
+        "temporal_coverage_fraction": (
+            (selected[-1]["end_monotonic_s"] - selected[0]["start_monotonic_s"])
+            / (end - start)
+            if selected and end > start else (0.0 if not selected else None)
+        ),
+        "request_ids": [p.get("sequence") for p in selected],
+    }
+    for dimension in ("endpoint", "sas"):
+        key = f"{dimension}_available"
+        episodes = []
+        i = 0
+        while i < len(selected):
+            if selected[i].get(key) is not False:
+                i += 1
+                continue
+            first = i
+            while i + 1 < len(selected) and selected[i + 1].get(key) is False:
+                i += 1
+            last = i
+            previous = selected[first - 1] if first > 0 else None
+            following = selected[last + 1] if last + 1 < len(selected) else None
+            lower = max(
+                0.0,
+                selected[last]["start_monotonic_s"] - selected[first]["end_monotonic_s"],
+            )
+            upper_start = previous["start_monotonic_s"] if previous else start
+            upper_end = following["end_monotonic_s"] if following else end
+            episodes.append({
+                "first_unavailable_utc": selected[first].get("start_utc"),
+                "last_unavailable_utc": selected[last].get("start_utc"),
+                "lower_bound_s": lower,
+                "upper_bound_s": max(0.0, upper_end - upper_start),
+                "bounded_before": previous is not None and previous.get(key) is True,
+                "bounded_after": following is not None and following.get(key) is True,
+                "planned": all(p.get("planned_transition") for p in selected[first:last + 1]),
+                "samples": last - first + 1,
+            })
+            i += 1
+        known = [p for p in selected if p.get(key) is not None]
+        unavailable = sum(p.get(key) is False for p in known)
+        unexpected = sum(
+            p.get(key) is False and not p.get("planned_transition") for p in known
+        )
+        sufficient = len(known) >= min_observations
+        if unavailable:
+            status = "unavailability_observed"
+        elif sufficient:
+            status = "no_failure_observed"
+        else:
+            status = "insufficient_data"
+        result[dimension] = {
+            "status": status,
+            "available_samples": sum(p.get(key) is True for p in known),
+            "unavailable_samples": unavailable if known else None,
+            "unexpected_unavailable_samples": unexpected if known else None,
+            "sufficient_observations": sufficient,
+            "episodes": episodes,
+            "observed_unavailability_lower_bound_s": (
+                sum(e["lower_bound_s"] for e in episodes) if unavailable else None
+            ),
+            "observed_unavailability_upper_bound_s": (
+                sum(e["upper_bound_s"] for e in episodes) if unavailable else None
+            ),
+            "exact_unavailability_s": None,
+        }
+    return result
