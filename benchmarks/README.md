@@ -28,3 +28,31 @@ Instrumentação de latência: `SAS_TIMING=1` (desligada por padrão na app).
 
 
 > Prefer `./scripts/evaluate.sh` for the laboratory evaluation workflow. `run_campaign.py` remains a low-level benchkit runner writing under `artifacts/raw/`.
+
+## Cenário integrado de gerenciamento por BandProfile
+
+Estágio opcional, excluído de `all`. Executa três instâncias reais do SAS Agent
+com a mesma imagem Docker, mTLS e estado SQLite independente. Compara a
+substituição seletiva de C com o reprovisionamento conjunto das três instâncias.
+Os perfis sintéticos de C e C' ficam em `benchmarks/integrated_profiles/`.
+
+```bash
+export OUT_ROOT="$PWD/evidence/runs/integrated-band-profile"
+export CERTS_DIR=/path/to/harness/certs
+export IMAGE_TAG=sas-agent:article
+
+./scripts/evaluate.sh preflight
+./scripts/evaluate.sh freeze
+PREPARE_ONLY=1 ./scripts/evaluate.sh integrated_band_profile
+./scripts/evaluate.sh integrated_band_profile
+
+.venv/bin/python analysis/validate_integrated_band_profile.py \
+  "$OUT_ROOT/14_integrated_band_profile"
+```
+
+O estágio aceita os parâmetros de
+`benchmarks/load/integrated_band_profile_bench.py --help`, por exemplo
+`--repeats 5 --population-a 1000 --population-b 300 --population-c 133`.
+Uma interrupção pode ser retomada executando novamente o mesmo estágio com o
+mesmo `OUT_ROOT`; tentativas anteriores são preservadas. Alterações de parâmetros
+exigem um novo diretório de campanha.
