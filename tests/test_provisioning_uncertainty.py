@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import math
 import random
 import tempfile
 import unittest
@@ -219,7 +221,23 @@ class GrantTests(unittest.TestCase):
         self.assertEqual(result["rank"], 15)
         self.assertTrue(result["p95_equals_max"])
         self.assertEqual(result["raw_check"], "verified")
-        self.assertEqual(self.audit(None)["raw_check"], "unavailable")
+        self.assertTrue(result["p95_equals_max_expected"])
+        self.assertTrue(result["p95_equals_max_empirically_verified"])
+        with self.assertRaisesRegex(ValueError, "grant_batches.csv is missing"):
+            self.audit(None)
+
+    def test_no_grant_batches_does_not_claim_empirical_p95_verification(self):
+        self.run.update(grant_batch_count="0", grant_batch_latency_p95_ms="")
+        for batches in (None, []):
+            with self.subTest(batches=batches):
+                result = u.grant_audit([self.run], batches, self.plan, set())[0]
+                self.assertEqual(result["raw_check"], "no_batches")
+                self.assertIsNone(result["recorded_p95_ms"])
+                self.assertIsNone(result["recomputed_p95_ms"])
+                self.assertIsNone(result["observed_max_ms"])
+                self.assertIsNone(result["p95_equals_max"])
+                self.assertIsNone(result["p95_equals_max_expected"])
+                self.assertFalse(result["p95_equals_max_empirically_verified"])
 
     def test_inconsistent_batches_rejected(self):
         for change in ({"latency_ms": 88}, {"items": 99}, {"block_id": "b02"},
@@ -396,6 +414,327 @@ class OfflineCampaignTests(unittest.TestCase):
         path.write_text(path.read_text().replace("test-1", "changed"))
         with self.assertRaisesRegex(ValueError, "consolidated CSV"):
             u.analyze(self.campaign, SETTINGS)
+
+    def grant_rows(self):
+        return u.read_csv(self.campaign / "grant_batches.csv")
+
+    def write_grants(self, rows):
+        u.pv.write_csv(self.campaign / "grant_batches.csv", rows, u.pv.GRANT_BATCH_FIELDS)
+
+    def attempt(self, index=0):
+        return u.pv.read_json(self.campaign / "attempts" / f"{index}.json")
+
+    def save_attempt(self, attempt, index=0):
+        u.pv.save_json(self.campaign / "attempts" / f"{index}.json", attempt)
+        u.pv.persist(self.campaign, self.plan)
+
+    def set_batches(self, latencies, index=0, *, failed_status=None, failure=False):
+        attempt = self.attempt(index)
+        batches = attempt["capture"]["grant_batches"]
+        if failure:
+            batches = batches[:len(latencies) + (1 if failed_status is not None else 0)]
+        for batch, latency in zip(batches, latencies):
+            batch["latency_ms"] = latency
+        if failed_status is not None:
+            batches[len(latencies)]["http_status"] = failed_status
+        attempt["capture"]["grant_batches"] = batches
+        run = attempt["row"]
+        run.update(
+            grant_batch_count=len(latencies),
+            grant_batch_latency_p95_ms=round(sorted(latencies)[math.ceil(0.95 * len(latencies)) - 1], 4)
+            if latencies else "",
+        )
+        if failure:
+            ok = 100 * len(latencies)
+            failed = 100 if failed_status is not None else 0
+            run.update(
+                devices_ok=ok, devices_failed=failed, devices_unaccounted=1500 - ok - failed,
+                grant_attempted=ok + failed, grant_success=ok, grant_failed=failed,
+                exit_code=1, load_complete=False, system_failure=True,
+                failure_class="measured_system", status="incomplete",
+            )
+            attempt.update(status="incomplete", system_failure=True, failure_class="measured_system")
+        self.save_attempt(attempt, index)
+        return attempt
+
+    def finish_campaign(self):
+        retained = u.pv.retained_runs(self.plan, u.pv.load_attempts(self.campaign))
+        path = self.campaign / "container_concurrency_manifest.json"
+        manifest = u.pv.read_json(path)
+        manifest.update(
+            status="completed",
+            run_ids=[retained[d["deployment_id"]]["run_id"] for d in self.plan["schedule"]],
+        )
+        u.pv.save_json(path, manifest)
+
+    def assert_integrity_error(self, pattern):
+        with mock.patch.object(u, "configuration", wraps=u.configuration) as calculate:
+            with self.assertRaisesRegex(ValueError, pattern):
+                u.analyze(self.campaign, SETTINGS)
+            calculate.assert_not_called()
+        with mock.patch("sys.stderr") as stderr:
+            self.assertEqual(u.main(self.args), 2)
+            self.assertTrue(stderr.write.called)
+        self.assertFalse(self.output.exists())
+
+    def functional(self, report, k=1):
+        return next(r for r in report["constraint_compliance"]
+                    if r["k_containers"] == k and r["constraint"] == "functional")
+
+    def test_completed_campaign_requires_raw_grant_csv(self):
+        for i in range(60):
+            self.add_run(i)
+            self.set_batches([], i, failure=True)
+        self.finish_campaign()
+        report = u.analyze(self.campaign, SETTINGS)
+        self.assertTrue(report["collection_complete"])
+        self.assertEqual(self.grant_rows(), [])
+        (self.campaign / "grant_batches.csv").unlink()
+        self.assert_integrity_error("completed campaign requires raw Grant evidence")
+
+    def test_partial_campaign_without_deployments_allows_missing_raw_csv(self):
+        self.assertFalse((self.campaign / "grant_batches.csv").exists())
+        report = u.analyze(self.campaign, SETTINGS)
+        self.assertFalse(report["collection_complete"])
+        self.assertEqual(report["grant_batches_by_run"], [])
+        self.assertTrue(all(r["median"] is None for r in report["configuration_intervals"]))
+        self.assertNotIn("campaign/grant_batches.csv", report["input_sha256"])
+
+    def test_retained_batches_require_raw_csv(self):
+        self.add_run(0)
+        (self.campaign / "grant_batches.csv").unlink()
+        self.assert_integrity_error("missing for retained attempts")
+
+    def test_intermediate_latency_change_is_detected_when_maximum_is_unchanged(self):
+        self.add_run(0)
+        self.set_batches([10.0 + i for i in range(15)])
+        rows = self.grant_rows()
+        rows[7]["latency_ms"] = "17.000001"
+        self.write_grants(rows)
+        self.assertEqual(max(float(r["latency_ms"]) for r in rows), 24.0)
+        self.assert_integrity_error("latency_ms differs from original attempt")
+
+    def test_missing_raw_grant_batch_is_rejected(self):
+        self.add_run(0)
+        self.write_grants(self.grant_rows()[1:])
+        self.assert_integrity_error("missing 1 Grant batch")
+
+    def test_additional_raw_grant_batch_is_rejected(self):
+        self.add_run(0)
+        self.set_batches([10.0, 20.0], failure=True)
+        rows = self.grant_rows()
+        rows.append({**rows[-1], "batch_index": "2"})
+        self.write_grants(rows)
+        self.assert_integrity_error("additional Grant batch")
+
+    def test_duplicate_raw_grant_batch_is_rejected(self):
+        self.add_run(0)
+        rows = self.grant_rows()
+        self.write_grants([*rows, dict(rows[0])])
+        self.assert_integrity_error("duplicate Grant batch")
+
+    def test_changed_raw_grant_fields_are_rejected(self):
+        self.add_run(0)
+        original = self.grant_rows()
+        for field, value in (
+            ("http_status", "201"), ("http_status", "500"),
+            ("deployment_id", "b01_k3"), ("block_id", "b02"),
+            ("k_containers", "3"), ("image_verification_status", "unavailable"),
+            ("items", "99"),
+        ):
+            with self.subTest(field=field, value=value):
+                rows = copy.deepcopy(original)
+                rows[0][field] = value
+                self.write_grants(rows)
+                self.assert_integrity_error(f"{field} differs from original attempt")
+
+    def test_unknown_raw_grant_attempt_is_rejected(self):
+        self.add_run(0)
+        rows = self.grant_rows()
+        rows.append({**rows[0], "run_id": "unknown"})
+        self.write_grants(rows)
+        self.assert_integrity_error("unknown attempt")
+
+    def test_corrupted_raw_grant_csv_is_rejected(self):
+        self.add_run(0)
+        path = self.campaign / "grant_batches.csv"
+        original = path.read_bytes()
+        for content, pattern in (
+            (b"", "invalid or missing Grant CSV header"),
+            (original + b"truncated,row\n", "incorrect number of columns"),
+            (original + b"\xff\n", "corrupted Grant CSV"),
+        ):
+            with self.subTest(pattern=pattern):
+                path.write_bytes(content)
+                self.assert_integrity_error(pattern)
+
+    def test_removed_original_batches_are_not_treated_as_absence(self):
+        self.add_run(0)
+        attempt = self.attempt()
+        attempt["capture"]["grant_batches"] = []
+        self.save_attempt(attempt)
+        self.assert_integrity_error("original attempt records 0 successful Grant batches")
+
+    def test_previous_attempts_are_preserved_for_audit_only(self):
+        self.add_run(0)
+        current = self.attempt()
+        previous = copy.deepcopy(current)
+        previous.update(run_id="previous", status="incomplete", failure_class="harness")
+        previous["capture"] = capture_for("previous", 1)
+        previous["capture"]["grant_batches"] = [
+            {**current["capture"]["grant_batches"][0], "latency_ms": 99999.0}
+        ]
+        previous["row"].update(
+            run_id="previous", exit_code=2, load_complete=False,
+            devices_ok=100, devices_failed=0, devices_unaccounted=1400,
+            grant_attempted=100, grant_success=100, grant_failed=0,
+            grant_batch_count=1, grant_batch_latency_p95_ms=99999.0,
+            failure_class="harness", status="incomplete",
+        )
+        verification = u.pv.image_verification(previous["capture"], 1, "sha256:synthetic", "previous")
+        previous.update(verification)
+        previous["row"].update(verification)
+        u.pv.save_json(self.campaign / "attempts" / "0-previous.json", previous)
+        u.pv.persist(self.campaign, self.plan)
+        path = self.campaign / "grant_batches.csv"
+        before = path.read_bytes()
+
+        report = u.analyze(self.campaign, SETTINGS)
+        self.assertEqual([r["run_id"] for r in report["grant_batches_by_run"]], ["test-0"])
+        self.assertEqual(report["grant_batches_by_run"][0]["observed_max_ms"], 100.0)
+        grant = next(r for r in report["configuration_intervals"]
+                     if r["k_containers"] == 1 and r["metric"] == "grant_batch_p95_ms")
+        self.assertEqual((grant["eligible"], grant["median"]), (1, 100.0))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(sum(r["run_id"] == "previous" for r in self.grant_rows()), 1)
+
+        rows = self.grant_rows()
+        next(r for r in rows if r["run_id"] == "previous")["latency_ms"] = "1.0"
+        self.write_grants(rows)
+        self.assert_integrity_error("latency_ms differs from original attempt")
+
+    def test_real_failure_before_grants_is_preserved(self):
+        self.add_run(0)
+        self.set_batches([], failure=True)
+        path = self.campaign / "grant_batches.csv"
+        for remove in (False, True):
+            with self.subTest(remove=remove):
+                if remove:
+                    path.unlink()
+                report = u.analyze(self.campaign, SETTINGS)
+                audit = report["grant_batches_by_run"]
+                self.assertEqual(len(audit), 1)
+                self.assertEqual(audit[0]["raw_check"], "no_batches")
+                self.assertIsNone(audit[0]["recorded_p95_ms"])
+                self.assertIsNone(audit[0]["recomputed_p95_ms"])
+                self.assertIsNone(audit[0]["p95_equals_max"])
+                self.assertFalse(audit[0]["p95_equals_max_empirically_verified"])
+                self.assertEqual(self.functional(report)["functional_failures"], 1)
+                grant = next(r for r in report["configuration_intervals"]
+                             if r["k_containers"] == 1 and r["metric"] == "grant_batch_p95_ms")
+                self.assertEqual(grant["eligible"], 0)
+                self.assertIsNone(grant["median"])
+
+    def test_partial_batches_and_http_failure_are_preserved(self):
+        self.add_run(0)
+        self.set_batches([10.5, 30.25], failed_status=500, failure=True)
+        report = u.analyze(self.campaign, SETTINGS)
+        audit = report["grant_batches_by_run"][0]
+        self.assertEqual(audit["observed_batches"], 2)
+        self.assertEqual(audit["rank"], 2)
+        self.assertEqual(audit["batch_sizes"], [100, 100])
+        self.assertEqual(audit["recomputed_p95_ms"], 30.25)
+        self.assertTrue(audit["p95_equals_max"])
+        self.assertEqual(self.grant_rows()[-1]["http_status"], "500")
+        self.assertEqual(self.functional(report)["functional_failures"], 1)
+        grant = next(r for r in report["configuration_intervals"]
+                     if r["k_containers"] == 1 and r["metric"] == "grant_batch_p95_ms")
+        self.assertEqual(grant["eligible"], 0)
+
+        (self.campaign / "grant_batches.csv").unlink()
+        self.assert_integrity_error("missing for retained attempts")
+
+    def test_only_failed_http_batch_remains_without_p95(self):
+        self.add_run(0)
+        self.set_batches([], failed_status=503, failure=True)
+        report = u.analyze(self.campaign, SETTINGS)
+        audit = report["grant_batches_by_run"][0]
+        self.assertEqual(audit["observed_batches"], 0)
+        self.assertEqual(audit["raw_check"], "missing_p95")
+        self.assertIsNone(audit["recomputed_p95_ms"])
+        self.assertIsNone(audit["p95_equals_max"])
+        self.assertFalse(audit["p95_equals_max_empirically_verified"])
+        self.assertEqual(self.functional(report)["functional_failures"], 1)
+
+    def test_serialized_grant_precision_is_preserved(self):
+        self.add_run(0)
+        latencies = [1e-7, 0.1 + 0.2, 1, 12.345678901234567] + [
+            20.0 + i for i in range(10)
+        ] + [99.12345678901234]
+        self.set_batches(latencies)
+        rows = self.grant_rows()
+        self.assertEqual([r["latency_ms"] for r in rows], [str(v) for v in latencies])
+        self.assertEqual([float(r["latency_ms"]) for r in rows], latencies)
+        report = u.analyze(self.campaign, SETTINGS)
+        audit = report["grant_batches_by_run"][0]
+        self.assertEqual(audit["recomputed_p95_ms"], latencies[-1])
+        self.assertEqual(audit["recorded_p95_ms"], 99.1235)
+
+        rows[1]["latency_ms"] = repr(math.nextafter(latencies[1], math.inf))
+        self.write_grants(rows)
+        self.assert_integrity_error("latency_ms differs from original attempt")
+
+    def test_completed_campaign_with_all_three_k_values(self):
+        for i in range(60):
+            self.add_run(i)
+        self.finish_campaign()
+        report = u.analyze(self.campaign, SETTINGS)
+        self.assertEqual(report["campaign_status"], "completed")
+        self.assertTrue(report["collection_complete"])
+        audit = report["grant_batches_by_run"]
+        self.assertEqual(len(audit), 60)
+        self.assertEqual({r["k_containers"] for r in audit}, {1, 3, 5})
+        self.assertEqual(len(self.grant_rows()), 900)
+        for entry in audit:
+            self.assertEqual(entry["observed_batches"], 15)
+            self.assertEqual(entry["batch_sizes"], [100] * 15)
+            self.assertEqual(entry["rank"], 15)
+            self.assertTrue(entry["p95_equals_max_expected"])
+            self.assertTrue(entry["p95_equals_max"])
+            self.assertTrue(entry["p95_equals_max_empirically_verified"])
+            self.assertEqual(entry["raw_check"], "verified")
+        for summary in report["configuration_intervals"]:
+            self.assertEqual(summary["eligible"], 20)
+
+    def test_equivalent_valid_inputs_preserve_statistical_results(self):
+        for i in range(6):
+            self.add_run(i)
+            k = self.plan["schedule"][i]["k_containers"]
+            self.set_batches([10.0 * k + i + j / 10 for j in range(15)], i)
+        baseline = u.analyze(self.campaign, SETTINGS)
+        self.write_grants(list(reversed(self.grant_rows())))
+        reordered = u.analyze(self.campaign, SETTINGS)
+        for name in (*u.TABLES, "constraint_compliance", "block_contrasts",
+                     "grant_batches_by_run", "coldstart_uncertainty"):
+            self.assertEqual(baseline[name], reordered[name], name)
+
+        data = u.validation.analyze(self.campaign)
+        deployments = [r for r in data["deployments"] if r["phase"] == u.PHASE]
+        expected = [
+            u.configuration(
+                k, metric, [r for r in deployments if r["k_containers"] == k],
+                self.plan["repeats"], SETTINGS,
+            )
+            for k in u.pv.K_VALUES for metric in u.METRICS
+        ]
+        self.assertEqual(baseline["configuration_intervals"], expected)
+        pairs = [p for p in data["paired_comparisons"] if p["phase"] == u.PHASE]
+        self.assertEqual(baseline["paired_effects"], u.paired_effects(pairs, SETTINGS))
+        for k in (1, 3, 5):
+            grant = next(r for r in baseline["configuration_intervals"]
+                         if r["k_containers"] == k and r["metric"] == "grant_batch_p95_ms")
+            first = (1, 3, 5).index(k)
+            self.assertAlmostEqual(grant["median"], 10.0 * k + first + 1.5 + 1.4)
 
     def test_existing_directory_is_never_overwritten(self):
         self.output.mkdir()

@@ -104,6 +104,165 @@ def read_csv(path: Path) -> list[Row]:
         return list(csv.DictReader(f))
 
 
+GRANT_KEY = ("run_id", "worker_id", "batch_index")
+
+
+def grant_key(batch: Row, source: str) -> tuple[str, ...]:
+    key = tuple(pv.csv_value(batch.get(field)) for field in GRANT_KEY)
+    if any(value == "" for value in key):
+        raise ValueError(f"{source}: Grant batch has an incomplete identifier {key}")
+    return key
+
+
+def verify_grant_evidence(campaign: Path, plan: Row, *, completed: bool) -> list[Row] | None:
+    """Compare every raw Grant batch with the original attempt, including retries."""
+    attempts = pv.load_attempts(campaign)
+    retained = pv.retained_runs(plan, attempts)
+    retained_ids = {a["run_id"] for a in retained.values()}
+    schedule = {d["deployment_id"]: d for d in plan["schedule"]}
+    known = {pv.csv_value(a["run_id"]): a for a in attempts}
+    path = campaign / "grant_batches.csv"
+
+    for attempt in attempts:
+        rid = attempt["run_id"]
+        capture = attempt.get("capture")
+        if capture is None:
+            capture = {}
+        if not isinstance(capture, dict):
+            raise ValueError(f"{rid}: invalid capture in original attempt")
+        captured = capture.get("grant_batches", [])
+        if not isinstance(captured, list) or any(not isinstance(b, dict) for b in captured):
+            raise ValueError(f"{rid}: invalid capture.grant_batches in original attempt")
+        workers = capture.get("workers") or []
+        if not isinstance(workers, list) or any(not isinstance(w, dict) for w in workers):
+            raise ValueError(f"{rid}: invalid worker evidence in original attempt")
+        worker_batches = []
+        for worker in workers:
+            entries = worker.get("grant_batches", [])
+            if not isinstance(entries, list):
+                raise ValueError(f"{rid}: invalid worker Grant batches in original attempt")
+            worker_batches.extend(entries)
+        if worker_batches and worker_batches != captured:
+            raise ValueError(
+                f"{rid}: capture.grant_batches differs from Grant batches recorded by workers"
+            )
+        if captured:
+            slot = schedule[attempt["deployment_id"]]
+            for field in ("block_id", "k_containers"):
+                if pv.csv_value(attempt.get(field)) != pv.csv_value(slot[field]):
+                    raise ValueError(f"{rid}: original Grant attempt {field} differs from planned deployment")
+            for batch in captured:
+                for field in ("run_id", "deployment_id", "block_id", "k_containers",
+                              "image_verification_status"):
+                    if field in batch and pv.csv_value(batch[field]) != pv.csv_value(attempt.get(field)):
+                        raise ValueError(
+                            f"{rid}: original Grant batch {field} differs from its attempt"
+                        )
+
+    expected: dict[tuple[str, ...], Row] = {}
+    for batch in pv.grant_batch_rows(attempts):
+        key = grant_key(batch, "original attempt")
+        if key in expected:
+            raise ValueError(f"duplicate Grant batch in original attempt: {key}")
+        expected[key] = {field: pv.csv_value(batch.get(field)) for field in pv.GRANT_BATCH_FIELDS}
+
+    # The consolidated record must also agree with the original attempt, so that
+    # removing batches from both the attempt and the raw CSV cannot hide lost data.
+    for attempt in retained.values():
+        rid = attempt["run_id"]
+        row = attempt.get("row") or {}
+        captured = (attempt.get("capture") or {}).get("grant_batches", [])
+        if not row:
+            continue
+        successful = 0
+        for batch in captured:
+            try:
+                status = int(batch["http_status"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"{rid}: invalid HTTP status in original Grant batch") from exc
+            successful += int(200 <= status < 300)
+        count = row.get("grant_batch_count")
+        recorded = row.get("grant_batch_latency_p95_ms")
+        try:
+            expected_count = int(count) if count not in ("", None) else 0
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{rid}: invalid Grant batch count in original attempt") from exc
+        if successful != expected_count:
+            raise ValueError(
+                f"{rid}: original attempt records {successful} successful Grant batches, "
+                f"but its consolidated row records {expected_count}"
+            )
+        if recorded not in ("", None):
+            if pv.number(recorded) is None:
+                raise ValueError(f"{rid}: invalid recorded Grant p95")
+            if not successful:
+                raise ValueError(f"{rid}: recorded Grant p95 has no corresponding original Grant batches")
+        elif successful:
+            raise ValueError(f"{rid}: original Grant batches exist but recorded Grant p95 is missing")
+
+    if not path.exists() and not path.is_symlink():
+        if completed:
+            raise ValueError(f"completed campaign requires raw Grant evidence: {path} is missing")
+        required = [
+            a["run_id"] for a in retained.values()
+            if (a.get("capture") or {}).get("grant_batches")
+        ]
+        if required:
+            raise ValueError(
+                f"raw Grant evidence {path} is missing for retained attempts with recorded batches: "
+                + ", ".join(required)
+            )
+        if expected:
+            raise ValueError(
+                f"raw Grant evidence {path} is missing for previous attempts with recorded batches"
+            )
+        return None
+
+    try:
+        with path.open(encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh, strict=True)
+            if reader.fieldnames != pv.GRANT_BATCH_FIELDS:
+                raise ValueError(
+                    f"{path}: invalid or missing Grant CSV header; expected columns "
+                    + ", ".join(pv.GRANT_BATCH_FIELDS)
+                )
+            actual_rows = list(reader)
+    except (csv.Error, UnicodeError) as exc:
+        raise ValueError(f"{path}: corrupted Grant CSV: {exc}") from exc
+
+    actual: dict[tuple[str, ...], Row] = {}
+    for line, batch in enumerate(actual_rows, 2):
+        if None in batch or any(value is None for value in batch.values()):
+            raise ValueError(f"{path}: corrupted Grant CSV record {line}: incorrect number of columns")
+        if any("\x00" in value for value in batch.values()):
+            raise ValueError(f"{path}: corrupted Grant CSV record {line}: NUL character")
+        key = grant_key(batch, str(path))
+        if batch["run_id"] not in known:
+            raise ValueError(f"{path}: Grant batch refers to unknown attempt {batch['run_id']!r}")
+        if key in actual:
+            raise ValueError(f"{path}: duplicate Grant batch {key}")
+        if key not in expected:
+            raise ValueError(f"{path}: additional Grant batch {key} not recorded in original attempt")
+        original = expected[key]
+        for field in pv.GRANT_BATCH_FIELDS:
+            if batch[field] != original[field]:
+                raise ValueError(
+                    f"{path}: Grant batch {key} {field} differs from original attempt: "
+                    f"CSV={batch[field]!r}, attempt={original[field]!r}"
+                )
+        actual[key] = batch
+
+    missing = [key for key in expected if key not in actual]
+    if missing:
+        raise ValueError(
+            f"{path}: missing {len(missing)} Grant batch(es) recorded in original attempts; "
+            f"first missing batch: {missing[0]}"
+        )
+    # Previous and retried attempts remain in the raw CSV for audit only.
+    retained_keys = {pv.csv_value(rid) for rid in retained_ids}
+    return [batch for batch in actual_rows if batch["run_id"] in retained_keys]
+
+
 def grant_audit(runs: list[Row], batches: list[Row] | None, plan: Row,
                 complete_ids: set[str]) -> list[Row]:
     """Only the P0-02 consolidated runs are retained; raw CSV includes retries."""
@@ -148,10 +307,18 @@ def grant_audit(runs: list[Row], batches: list[Row] | None, plan: Row,
         expected = sum(math.ceil(n / batch_max) for n in slot["devices_per_instance"])
         if count is not None and not 0 <= count <= expected:
             raise ValueError(f"{rid}: invalid Grant batch count")
-        if rid in complete_ids and recorded is not None and count != expected:
+        if rid in complete_ids and count != expected:
             raise ValueError(f"{rid}: unexpected batch count for a complete load")
         raw = stats.p95_report(latencies)
-        if batches is not None:
+        if batches is None:
+            if count or recorded is not None or rid in complete_ids or row.get(
+                "grant_batch_latency_p95_ms"
+            ) not in ("", None):
+                raise ValueError(
+                    f"{rid}: raw Grant evidence grant_batches.csv is missing for a deployment "
+                    "with expected Grant batches"
+                )
+        else:
             if len(latencies) != (count or 0):
                 raise ValueError(f"{rid}: inconsistent Grant batch count")
             if recorded is not None and (
@@ -166,9 +333,10 @@ def grant_audit(runs: list[Row], batches: list[Row] | None, plan: Row,
             "recomputed_p95_ms": raw["p95"], "observed_max_ms": max(latencies, default=None),
             "estimator": "nearest_rank", "rank": rank, "recorded_p95_ms": recorded,
             "rank_is_last": rank == count if rank else None,
-            "p95_equals_max": (raw["p95"] == max(latencies) if latencies
-                               else True if rank and rank == count and recorded is not None else None),
-            "raw_check": ("unavailable" if batches is None else
+            "p95_equals_max_expected": rank == count if rank else None,
+            "p95_equals_max": raw["p95"] == max(latencies) if latencies else None,
+            "p95_equals_max_empirically_verified": bool(latencies),
+            "raw_check": ("no_batches" if not by_id[rid] else
                           "missing_p95" if recorded is None else "verified"),
         })
     return reports
@@ -440,10 +608,11 @@ def analyze(campaign: Path, settings: Settings = Settings()) -> Row:
         raise ValueError("zero-margin selection differs from original calibration")
 
     deployments = [r for r in data["deployments"] if r["phase"] == PHASE]
+    completed = manifest.get("status") == "completed" or bool(data["collection_complete"])
+    batches = verify_grant_evidence(campaign, plan, completed=completed)
     runs = campaign / "container_concurrency_runs.csv"
-    batches = campaign / "grant_batches.csv"
     audit = grant_audit(
-        read_csv(runs) if runs.exists() else [], read_csv(batches) if batches.exists() else None,
+        read_csv(runs) if runs.exists() else [], batches,
         plan, {r["run_id"] for r in deployments if r["complete"]},
     )
     groups = {k: [r for r in deployments if r["k_containers"] == k] for k in pv.K_VALUES}
@@ -487,7 +656,11 @@ def analyze(campaign: Path, settings: Settings = Settings()) -> Row:
             "paired": "P0-02 eligible blocks; resample whole within-block contrasts using identical draws "
                       "for both medians when defined. Relative effect is a fraction, not a ratio of medians.",
             "grant": "Median of deployment p95s of HTTP 2xx Grant batches. Nearest rank ceil(0.95*n), "
-                     "rank 15 of 15 is the maximum. Raw check rounds to four decimals.",
+                     "rank 15 of 15 is the maximum. Raw check rounds to four decimals. "
+                     "p95_equals_max_expected describes the nearest-rank definition; "
+                     "p95_equals_max is empirical and is null without successful raw Grant batches. "
+                     "Raw Grant CSV is compared field by field with capture.grant_batches "
+                     "using the collector's CSV serialization.",
             "compliance": "Two-sided Wilson for successes/conclusive only, assuming independent deployments "
                           "within K. Quantitative metrics require complete comparable runs. Simultaneous "
                           "and functional failures follow P0-02. Coverage = conclusive/planned.",
