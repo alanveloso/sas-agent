@@ -43,6 +43,27 @@ def median(values: Sequence[float]) -> float | None:
     return float(_stats.median(values)) if values else None
 
 
+def sample_stdev(values: Sequence[float]) -> float | None:
+    return _stats.stdev(values) if len(values) >= 2 else None
+
+
+def wilson(successes: int, n: int, confidence: float = 0.95) -> tuple[float | None, float | None]:
+    """Two-sided score interval for independent binary experimental units."""
+    if not 0 <= successes <= n or not 0 < confidence < 1:
+        raise ValueError("invalid Wilson counts or confidence level")
+    if not n:
+        return None, None
+    z = -_stats.NormalDist().inv_cdf((1 - confidence) / 2)
+    p = successes / n
+    center = successes + z * z / 2
+    half = z * math.sqrt(n * p * (1 - p) + z * z / 4)
+    denominator = n + z * z
+    return (
+        0.0 if not successes else max(0.0, (center - half) / denominator),
+        1.0 if successes == n else min(1.0, (center + half) / denominator),
+    )
+
+
 def iqr(values: Sequence[float]) -> float | None:
     if len(values) < 2:
         return None
