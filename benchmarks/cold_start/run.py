@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Instrumented cold start (article experiment D)."""
+"""Instrumented cold start benchmark."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def main() -> int:
     p.add_argument("--smoke", action="store_true")
     p.add_argument("extra", nargs=argparse.REMAINDER)
     args = p.parse_args()
-    campaign = args.campaign_id or new_campaign_id("article")
+    campaign = args.campaign_id or new_campaign_id("cold-start")
     out = campaign_raw_dir(campaign, "instrumented_cold_start")
     cmd = [sys.executable, str(LOAD / "unified_coldstart.py"), "--out-dir", str(out)]
     if args.smoke:

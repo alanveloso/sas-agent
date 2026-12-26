@@ -1,6 +1,6 @@
 """End-to-end SQLite recovery over real HTTPS/mTLS (Docker), not in-process process_*.
 
-Complements ``test_sqlite_crash_recovery.py`` (which calls service functions directly).
+Extends the coverage of ``test_sqlite_crash_recovery.py`` (which calls service functions directly).
 
 Smoke only: one kill/restart cycle. Definitive repeats belong to the final campaign.
 
@@ -38,10 +38,21 @@ from common import (  # noqa: E402
     wait_http_200,
 )
 
-IMAGE = os.environ.get("SAS_RECOVERY_IMAGE", "sas-agent:article")
+def _load_historical_evidence():
+    import types
+    path = ROOT / "scripts/lib/historical_evidence.py"
+    module = types.ModuleType("_sas_historical_evidence")
+    module.__file__ = str(path)
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module.__dict__)
+    return module
+
+
+history_compat = _load_historical_evidence()
+
+IMAGE = os.environ.get("SAS_RECOVERY_IMAGE", "sas-agent:evaluation")
 CERTS_CANDIDATES = [
     Path(os.environ["HARNESS_CERTS_DIR"]) if os.environ.get("HARNESS_CERTS_DIR") else None,
-    ROOT / "evidence/tnsm-2026-12135-controlled-20261111T205011Z/meta/harness_certs",
+    ROOT / history_compat.CONTROLLED_20261111_CERTS,
     ROOT.parent / "src" / "harness" / "certs",
 ]
 
@@ -91,10 +102,16 @@ class HttpMtlsSqliteRecoverySmoke(unittest.TestCase):
         self.data_dir.mkdir()
         self.db_host = self.data_dir / "recovery.db"
         self.timeline: dict[str, object] = {"clock": "CLOCK_MONOTONIC+UTC", "events": []}
-        _run(["docker", "rm", "-f", self.NAME])
+        # In evaluation pipeline discovery a name collision must fail, never evict
+        # another owner's container (including one created after admission).
+        self.evaluation_pipeline = os.environ.get("SAS_EVALUATION_PIPELINE") == "1"
+        self.target = None if self.evaluation_pipeline else self.NAME
+        if self.target:
+            _run(["docker", "rm", "-f", self.target])
 
     def tearDown(self) -> None:
-        _run(["docker", "rm", "-f", self.NAME])
+        if self.target:
+            _run(["docker", "rm", "-f", self.target])
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _mark(self, name: str, **extra: object) -> None:
@@ -119,6 +136,9 @@ class HttpMtlsSqliteRecoverySmoke(unittest.TestCase):
         ]
         proc = _run(cmd)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        if self.evaluation_pipeline:
+            self.assertRegex(proc.stdout.strip(), r"^[0-9a-f]{64}$")
+            self.target = proc.stdout.strip()
 
     def _base(self) -> str:
         return f"https://127.0.0.1:{self.HOST_PORT}"
@@ -188,9 +208,9 @@ class HttpMtlsSqliteRecoverySmoke(unittest.TestCase):
 
         # --- kill ---
         self._mark("sigkill")
-        kill = _run(["docker", "kill", "--signal", "SIGKILL", self.NAME])
+        kill = _run(["docker", "kill", "--signal", "SIGKILL", self.target])
         self.assertEqual(kill.returncode, 0, kill.stderr)
-        _run(["docker", "rm", "-f", self.NAME])
+        _run(["docker", "rm", "-f", self.target])
         self._mark("container_removed")
 
         # --- restart same DB ---

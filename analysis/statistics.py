@@ -43,6 +43,27 @@ def median(values: Sequence[float]) -> float | None:
     return float(_stats.median(values)) if values else None
 
 
+def sample_stdev(values: Sequence[float]) -> float | None:
+    return _stats.stdev(values) if len(values) >= 2 else None
+
+
+def wilson(successes: int, n: int, confidence: float = 0.95) -> tuple[float | None, float | None]:
+    """Two-sided score interval for independent binary experimental units."""
+    if not 0 <= successes <= n or not 0 < confidence < 1:
+        raise ValueError("invalid Wilson counts or confidence level")
+    if not n:
+        return None, None
+    z = -_stats.NormalDist().inv_cdf((1 - confidence) / 2)
+    p = successes / n
+    center = successes + z * z / 2
+    half = z * math.sqrt(n * p * (1 - p) + z * z / 4)
+    denominator = n + z * z
+    return (
+        0.0 if not successes else max(0.0, (center - half) / denominator),
+        1.0 if successes == n else min(1.0, (center + half) / denominator),
+    )
+
+
 def iqr(values: Sequence[float]) -> float | None:
     if len(values) < 2:
         return None
@@ -118,7 +139,7 @@ def p95_report(values: Sequence[float]) -> dict[str, Any]:
     }
 
 
-# Catalog of article experiments: independent unit vs what summaries currently count.
+# Catalog of benchmark experiments: independent unit vs what summaries currently count.
 EXPERIMENT_UNITS: dict[str, dict[str, Any]] = {
     "lifecycle_decomp": {
         "summary_n_counts": (
@@ -126,7 +147,7 @@ EXPERIMENT_UNITS: dict[str, dict[str, Any]] = {
             "summaries expose n≈30 measured cycles after warmup"
         ),
         "independent_unit": (
-            "Docker deployment (one container). Article multiband design: "
+            "Docker deployment (one container). Multiband experimental design: "
             "8 profiles × ≥5 independent deployments × 30 measured cycles"
         ),
         "default_n_within_unit": 30,
@@ -205,7 +226,7 @@ EXPERIMENT_UNITS: dict[str, dict[str, Any]] = {
         "mean_ci_appropriate_on_summary_n": False,
         "note": (
             "Primary inference: blocked log-contrasts across complete repeats. "
-            "CRD two-way ANOVA that ignores blocks is supplementary only."
+            "CRD two-way ANOVA that ignores blocks is an unblocked sensitivity analysis only."
         ),
         "p95_on_summary_n": "probe_grant_p95_ms is within-run probe p95 if present",
         "figure_dispersion": "tables use median/IQR over repeats; effects use block contrasts",
@@ -225,6 +246,6 @@ EXPERIMENT_UNITS: dict[str, dict[str, Any]] = {
         "default_n_independent": 3,
         "pseudoreplication_risk": False,
         "mean_ci_appropriate_on_summary_n": True,
-        "note": "txfix schedule (respect_transmit_expire) is the article-relevant corpus",
+        "note": "txfix schedule (respect_transmit_expire) is the primary evaluation dataset",
     },
 }

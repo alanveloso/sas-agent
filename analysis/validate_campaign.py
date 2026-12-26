@@ -19,7 +19,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 RAW = REPO / "artifacts" / "raw"
 
-# Exclusive lifecycle stack (article bars)
+# Exclusive lifecycle stack (stacked bar charts)
 LIFE_STAGES = (
     "stage_handler_ms",
     "stage_database_ms",

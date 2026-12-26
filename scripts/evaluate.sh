@@ -7,7 +7,7 @@
 #
 # Usage:
 #   ./scripts/evaluate.sh help
-#   ./scripts/evaluate.sh host-preflight [--wait] [--image sas-agent:article]
+#   ./scripts/evaluate.sh host-preflight [--wait] [--image sas-agent:evaluation]
 #   OUT_ROOT=evidence/runs/<stamp> CERTS_DIR=... ./scripts/evaluate.sh preflight
 #   ./scripts/evaluate.sh freeze
 #   ./scripts/evaluate.sh <campaign-stage>   # see ./scripts/evaluate.sh stages
@@ -31,7 +31,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
 PY="${PY:-$REPO/.venv/bin/python}"
-IMAGE_TAG="${IMAGE_TAG:-sas-agent:article}"
+IMAGE_TAG="${IMAGE_TAG:-sas-agent:evaluation}"
 CAMPAIGN="$REPO/scripts/lib/run_campaign.sh"
 HOST_PREFLIGHT="$REPO/scripts/lib/preflight_host.sh"
 EXPERIMENTS="$REPO/evidence/experiments"
@@ -44,6 +44,7 @@ usage() {
 SAS Agent evaluation entrypoint
 
 Campaign stages (resume via STAGE_*_DONE under OUT_ROOT):
+  pipeline {plan|prepare|tests|collect|analyze|validate|status|resume|run}
   preflight freeze inventory
   unittest security_tests
   isolation cert_matrix boundary robustness winnforum
@@ -51,10 +52,14 @@ Campaign stages (resume via STAGE_*_DONE under OUT_ROOT):
   process_concurrency container_concurrency container_per_agent
   sustained colocated recovery
   k5_validation k3_validation offline_selection
+  integrated_band_profile provisioning_validation persistent_mtls_revocation (opt-in; excluded from all)
+  readiness_polling_sensitivity (opt-in; excluded from all)
   analyze checksums status dry-run all
 
 Collection / analysis:
   host-preflight     Host readiness checks (thermal, load, updates, git)
+  host_audit         Read-only inventory and historical comparison (opt-in)
+  host_ready         Evaluation campaign admission (opt-in; WAIT_FOR_STABILITY=1)
   validate           Validate published evidence/experiments
   tables             Regenerate analysis tables
   figures            Regenerate analysis figures
@@ -140,9 +145,25 @@ case "$CMD" in
   stages)
     usage
     ;;
+  pipeline)
+    if [[ "${1:-}" == plan || "${1:-}" == status ]] && ! command -v "$PY" >/dev/null 2>&1; then
+      PY=python3
+    fi
+    command -v "$PY" >/dev/null 2>&1 || die "configure PY for the experiment environment"
+    exec "$PY" -B "$REPO/scripts/lib/evaluation_pipeline.py" "$@"
+    ;;
   host-preflight)
     [[ -x "$HOST_PREFLIGHT" ]] || die "missing $HOST_PREFLIGHT"
     exec "$HOST_PREFLIGHT" --image "$IMAGE_TAG" "$@"
+    ;;
+  host_audit|host_ready)
+    audit_py="$PY"
+    if ! command -v "$audit_py" >/dev/null 2>&1; then
+      audit_py="$(command -v python3 || true)"
+      [[ -n "$audit_py" ]] || die "no Python interpreter available for host audit"
+    fi
+    exec "$audit_py" -B "$REPO/scripts/lib/experiment_host_audit.py" \
+      "$CMD" --python "$PY" --image "$IMAGE_TAG" "$@"
     ;;
   validate) cmd_validate ;;
   tables) cmd_tables ;;
@@ -153,7 +174,7 @@ case "$CMD" in
   rebuild-manifest|manifest) cmd_rebuild_manifest ;;
   winnforum) cmd_winnforum ;;
   # Campaign runner stages (including in-campaign winnforum parse/harness stage)
-  preflight|freeze|inventory|unittest|security_tests|isolation|cert_matrix|boundary|robustness|coldstart|lifecycle|tls|persistence|factorial|process_concurrency|container_concurrency|container_per_agent|sustained|colocated|recovery|k5_validation|k3_validation|offline_selection|analyze|checksums|status|dry-run|all|winnforum-stage)
+  preflight|freeze|inventory|unittest|security_tests|isolation|cert_matrix|boundary|robustness|coldstart|lifecycle|tls|persistence|factorial|process_concurrency|container_concurrency|container_per_agent|sustained|colocated|recovery|k5_validation|k3_validation|offline_selection|integrated_band_profile|provisioning_validation|persistent_mtls_revocation|readiness_polling_sensitivity|analyze|checksums|status|dry-run|all|winnforum-stage)
     stage="$CMD"
     [[ "$CMD" == "winnforum-stage" ]] && stage="winnforum"
     exec bash "$CAMPAIGN" "$stage" "$@"

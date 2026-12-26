@@ -108,7 +108,7 @@ def main() -> int:
     p.add_argument("--campaign-id", default=None)
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--with-postgres", action="store_true")
-    p.add_argument("--image", default="sas-agent:article")
+    p.add_argument("--image", default="sas-agent:evaluation")
     p.add_argument("--skip-lifecycle", action="store_true")
     p.add_argument("--skip-mtls", action="store_true")
     p.add_argument("--skip-persist", action="store_true")

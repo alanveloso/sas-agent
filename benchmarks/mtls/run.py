@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mTLS correctness + overhead (article experiment B).
+"""mTLS correctness + overhead benchmark.
 
 Runs certificate matrix then TLS vs mTLS overhead into the same campaign folder.
 """
@@ -24,7 +24,7 @@ def main() -> int:
     p.add_argument("--skip-correctness", action="store_true")
     p.add_argument("--skip-overhead", action="store_true")
     args = p.parse_args()
-    campaign = args.campaign_id or new_campaign_id("article")
+    campaign = args.campaign_id or new_campaign_id("mtls")
     out = campaign_raw_dir(campaign, "mtls_correctness_overhead")
     rc = 0
     if not args.smoke:

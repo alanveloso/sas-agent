@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from importlib import metadata as importlib_metadata
 from math import ceil
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import httpx
 
@@ -273,6 +273,9 @@ def wait_thermal_gate(
     timeout_sec: float = 600.0,
     out_path: Path | None = None,
     label: str = "thermal_gate",
+    monotonic: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+    clamp_sleep_to_deadline: bool = False,
 ) -> dict[str, Any]:
     """Block until host is cool/idle enough, or timeout; always write a snapshot.
 
@@ -281,14 +284,16 @@ def wait_thermal_gate(
     """
     import time as _time
 
-    t0 = _time.perf_counter()
+    clock = _time.perf_counter if monotonic is None else monotonic
+    pause = _time.sleep if sleep is None else sleep
+    t0 = clock()
     samples: list[dict[str, Any]] = []
     passed = False
     while True:
         snap = host_load_snapshot()
         snap["cpu_freq"] = cpu_freq_snapshot()
         snap["throttling_hints"] = thermal_throttling_hints()
-        snap["elapsed_wait_sec"] = round(_time.perf_counter() - t0, 2)
+        snap["elapsed_wait_sec"] = round(clock() - t0, 2)
         samples.append(snap)
         temp = snap.get("temperature_tctl_c")
         if temp is None:
@@ -301,9 +306,13 @@ def wait_thermal_gate(
         if temp_ok and load_ok and cpu_ok:
             passed = True
             break
-        if _time.perf_counter() - t0 >= timeout_sec:
+        elapsed = clock() - t0
+        if elapsed >= timeout_sec:
             break
-        _time.sleep(poll_sec)
+        delay = poll_sec
+        if clamp_sleep_to_deadline:
+            delay = max(0.0, min(poll_sec, timeout_sec - elapsed))
+        pause(delay)
 
     record: dict[str, Any] = {
         "label": label,
@@ -314,7 +323,7 @@ def wait_thermal_gate(
         "max_tctl_c_threshold": max_tctl_c,
         "max_load1_threshold": max_load1,
         "max_cpu_pct_threshold": max_cpu_pct,
-        "wait_sec": round(_time.perf_counter() - t0, 2),
+        "wait_sec": round(clock() - t0, 2),
         "final": samples[-1] if samples else {},
         "n_samples": len(samples),
         "git": git_snapshot(),
@@ -463,6 +472,14 @@ class DockerRunSpec:
     band_high_hz: int | None = None
     # Extra container environment variables (e.g. SAS_TLS_CLIENT_AUTH=none).
     extra_env: Mapping[str, str] | None = None
+    # Opt-in settings for harnesses that track ownership of every resource.
+    data_volume: str | None = None
+    network: str | None = None
+    labels: Mapping[str, str] | None = None
+    remove_existing: bool = True
+    timeout_sec: float = 120
+    publish_host: str | None = None
+    pull_never: bool = False
 
 
 def docker_rm(name: str) -> None:
@@ -477,7 +494,8 @@ def docker_rm(name: str) -> None:
 
 def docker_run(spec: DockerRunSpec) -> str:
     """Start a detached container; returns container id. Timer starts before call."""
-    docker_rm(spec.name)
+    if spec.remove_existing:
+        docker_rm(spec.name)
     certs = str(spec.certs_dir.expanduser().resolve())
     cmd = [
         "docker",
@@ -486,7 +504,10 @@ def docker_run(spec: DockerRunSpec) -> str:
         "--name",
         spec.name,
         "-p",
-        f"{spec.host_port}:{spec.container_port}",
+        (
+            f"{spec.publish_host}:{spec.host_port}:{spec.container_port}"
+            if spec.publish_host else f"{spec.host_port}:{spec.container_port}"
+        ),
         "-v",
         f"{certs}:/app/src/harness/certs:ro",
         "-e",
@@ -494,6 +515,8 @@ def docker_run(spec: DockerRunSpec) -> str:
         "-e",
         f"BAND_PROFILE={spec.band_profile}",
     ]
+    if spec.pull_never:
+        cmd.append("--pull=never")
     if spec.band_profile_file is not None:
         profile_host = str(spec.band_profile_file.expanduser().resolve())
         cmd += [
@@ -506,6 +529,12 @@ def docker_run(spec: DockerRunSpec) -> str:
         cmd += ["-e", f"BAND_LOW={spec.band_low_hz}"]
     if spec.band_high_hz is not None:
         cmd += ["-e", f"BAND_HIGH={spec.band_high_hz}"]
+    if spec.data_volume is not None:
+        cmd += ["-v", f"{spec.data_volume}:/data"]
+    if spec.network is not None:
+        cmd += ["--network", spec.network]
+    for key, value in (spec.labels or {}).items():
+        cmd += ["--label", f"{key}={value}"]
     extra_env = dict(spec.extra_env or {})
     admin_cert = spec.certs_dir.expanduser().resolve() / "domain_proxy.cert"
     if "SAS_ADMIN_CERT_SHA256" not in extra_env and admin_cert.is_file():
@@ -519,7 +548,7 @@ def docker_run(spec: DockerRunSpec) -> str:
         check=False,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=spec.timeout_sec,
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -552,7 +581,7 @@ def wait_http_200(
     ``attempts`` list), every try is appended as
     ``{start, end, ok, error, sleep_after_sec}`` with monotonic ``perf_counter``
     values. Canonical cold-start CSVs do not require this; it is for
-    complementary fine-grained campaigns.
+    detailed readiness diagnostic campaigns.
     """
     want_attempts = record_attempts or (
         trace is not None and isinstance(trace.get("attempts"), list)

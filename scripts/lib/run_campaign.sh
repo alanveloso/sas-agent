@@ -19,7 +19,7 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 log() { echo "[$(date -u +%H:%M:%SZ)] $*"; }
 
 PY="${PY:-$REPO/.venv/bin/python}"
-IMAGE_TAG="${IMAGE_TAG:-sas-agent:article}"
+IMAGE_TAG="${IMAGE_TAG:-sas-agent:evaluation}"
 HOST_COMMIT="${HOST_COMMIT:-$(git rev-parse HEAD)}"
 SEED="${SEED:-42}"
 SMOKE="${SMOKE:-0}"
@@ -28,6 +28,21 @@ STAMP="${STAMP:-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT_ROOT="${OUT_ROOT:-$REPO/evidence/runs/${STAMP}}"
 # Always absolute so staging symlinks under artifacts/raw/ resolve correctly.
 OUT_ROOT="$(cd "$REPO" && realpath -m "$OUT_ROOT")"
+# Host audits must also work before certificates or the environment are prepared.
+case "${1:-}" in
+  host_audit|host_ready)
+    audit_mode="$1"
+    shift
+    audit_py="$PY"
+    if ! command -v "$audit_py" >/dev/null 2>&1; then
+      audit_py="$(command -v python3 || true)"
+      [[ -n "$audit_py" ]] || die "no Python interpreter available for host audit"
+    fi
+    exec "$audit_py" -B "$REPO/scripts/lib/experiment_host_audit.py" \
+      "$audit_mode" --python "$PY" --image "$IMAGE_TAG" "$@"
+    ;;
+esac
+
 CERTS_DIR="${CERTS_DIR:-}"
 if [[ -z "$CERTS_DIR" ]]; then
   if [[ -f "$REPO/certs/harness/ca.cert" ]]; then CERTS_DIR="$REPO/certs/harness"
@@ -45,7 +60,7 @@ HARNESS_CERTS_DIR="${HARNESS_CERTS_DIR:-$CERTS_DIR}"
 CERTS_DIR="$(cd "$REPO" && realpath -m "$CERTS_DIR")"
 HARNESS_CERTS_DIR="$(cd "$REPO" && realpath -m "$HARNESS_CERTS_DIR")"
 
-# Complementary / selection (limits frozen; do not retune after observing results)
+# Provisioning validation / selection (limits frozen; do not retune after observing results)
 # Env overrides allowed for campaign wiring; P4 numeric limits stay illustrative-frozen.
 K5_SEED="${K5_SEED:-84242}"
 K5_REPEATS="${K5_REPEATS:-5}"
@@ -78,6 +93,9 @@ Stages (run independently; resume via STAGE_*_DONE):
   process_concurrency container_concurrency container_per_agent
   sustained colocated recovery
   k5_validation k3_validation offline_selection
+  integrated_band_profile provisioning_validation persistent_mtls_revocation (opt-in; excluded from all)
+  readiness_polling_sensitivity (opt-in; excluded from all)
+  host_audit host_ready (opt-in; excluded from all)
   analyze validate checksums
   status dry-run all
 
@@ -161,7 +179,13 @@ PY
 
 run_cmd() {
   local name="$1"; shift
-  log "RUN $name: $*"
+  # Provisioning validation reads sibling JSON files for seed separation. Keep the validator's
+  # redirected stdout parseable without changing the historical entry points.
+  if [[ "${SAS_EVALUATION_PIPELINE:-0}" == 1 && "$name" == integrated_band_profile_validate ]]; then
+    log "RUN $name: $*" >&2
+  else
+    log "RUN $name: $*"
+  fi
   record_attempt "$name" "start" "$*"
   if [[ "$DRY_RUN" == "1" ]]; then
     echo "(dry-run) $*"
@@ -262,7 +286,9 @@ stage_freeze() {
   local early
   for early in coldstart lifecycle tls persistence factorial \
                process_concurrency container_concurrency container_per_agent \
-               sustained colocated recovery k5_validation k3_validation; do
+               sustained colocated recovery k5_validation k3_validation \
+               integrated_band_profile provisioning_validation persistent_mtls_revocation \
+               readiness_polling_sensitivity; do
     if stage_done "$early"; then
       die "cannot freeze after stage $early already DONE — freeze must precede definitive experiments"
     fi
@@ -281,12 +307,18 @@ files = [
   "benchmarks/load/common.py",
   "benchmarks/load/colocated_sustained_bench.py",
   "benchmarks/load/container_concurrency_bench.py",
+  "benchmarks/load/provisioning_validation.py","analysis/provisioning_validation.py",
   "benchmarks/load/lifecycle_decomp_bench.py",
   "benchmarks/load/unified_coldstart.py",
+  "benchmarks/load/readiness_polling_sensitivity.py","analysis/statistics.py",
+  "analysis/readiness_polling_sensitivity.py","analysis/provisioning_uncertainty.py",
+  "benchmarks/profiles/cbrs_winnforum.json","benchmarks/profiles/br_anatel_privativa.json",
   "benchmarks/load/http_mtls_sqlite_recovery_campaign.py",
   "benchmarks/load/factorial_provisioning_bench.py",
   "benchmarks/load/persistence_modes_bench.py",
   "benchmarks/load/tls_mtls_overhead_bench.py",
+  "benchmarks/load/persistent_mtls_revocation_bench.py",
+  "benchmarks/load/cert_matrix_bench.py","tests/test_tls_persistent_revocation.py",
   "analysis/provisioning_selection.py","analysis/uncertainty_report.py",
   "scripts/evaluate.sh","scripts/lib/run_campaign.sh","scripts/lib/preflight_host.sh",
 ]
@@ -775,6 +807,330 @@ EOF
   mark_done k3_validation
 }
 
+stage_integrated_band_profile() {
+  refuse_published_tree
+  require_freeze
+  if stage_done integrated_band_profile; then
+    log "integrated_band_profile already done"
+    return 0
+  fi
+
+  local out="$OUT_ROOT/14_integrated_band_profile"
+  local frozen="$OUT_ROOT/meta/integrated_band_profile_frozen.json"
+  local args=(
+    --seed "$SEED"
+    --image "$IMAGE_TAG"
+    --certs-dir "$CERTS_DIR"
+    --out-dir "$out"
+    --freeze-plan "$frozen"
+  )
+  if [[ "$SMOKE" == "1" ]]; then
+    args+=(
+      --repeats 1
+      --population-a 10 --population-b 6 --population-c 4
+      --concurrent-sec 10 --continuity-sec 10
+    )
+  fi
+  args+=("$@")
+
+  if [[ "${PREPARE_ONLY:-0}" == "1" ]]; then
+    args+=(--prepare-only)
+  fi
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    run_cmd integrated_band_profile "$PY" benchmarks/load/integrated_band_profile_bench.py \
+      "${args[@]}" --plan-only
+    return 0
+  fi
+
+  if [[ "${PREPARE_ONLY:-0}" == "1" ]]; then
+    run_cmd integrated_band_profile "$PY" benchmarks/load/integrated_band_profile_bench.py "${args[@]}"
+    record_attempt integrated_band_profile "prepared_only" ""
+    return 0
+  fi
+
+  mkdir -p "$out"
+  local previous=0
+  if [[ -f "$out/latest_attempt.json" ]]; then
+    previous=1
+  fi
+  # Also recover when a previous process was killed before writing latest_attempt.
+  local attempt
+  for attempt in "$out"/attempt_*; do
+    [[ -d "$attempt" ]] && previous=1
+  done
+  if [[ "$previous" == "1" ]]; then
+    args+=(--resume)
+  fi
+
+  local previous_latest=""
+  if [[ -f "$out/latest_attempt.json" ]]; then
+    previous_latest="$(cat "$out/latest_attempt.json")"
+  fi
+
+  local ec=0
+  run_cmd integrated_band_profile "$PY" benchmarks/load/integrated_band_profile_bench.py \
+    "${args[@]}" --image-id "$(image_id)" || ec=$?
+
+  local validation=0
+  if [[ -f "$out/latest_attempt.json" ]] \
+      && [[ "$(cat "$out/latest_attempt.json")" != "$previous_latest" ]]; then
+    if [[ "${SAS_EVALUATION_PIPELINE:-0}" == 1 ]]; then
+      local validation_tmp
+      validation_tmp="$(mktemp "$out/.validation_latest.XXXXXX.tmp")"
+      run_cmd integrated_band_profile_validate "$PY" \
+        analysis/validate_integrated_band_profile.py "$out" \
+        >"$validation_tmp" || validation=$?
+      if "$PY" - "$validation_tmp" "$out/validation_latest.json" "$OUT_ROOT/meta/recovery" <<'PY'
+import json, os, shutil, sys, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+temp, target, recovery = map(Path, sys.argv[1:])
+report = json.loads(temp.read_text(encoding="utf-8"))
+if not isinstance(report, dict):
+    raise SystemExit("invalid integrated validation report")
+if target.is_symlink():
+    raise SystemExit("unsafe integrated validation report")
+if target.exists():
+    version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
+    directory = recovery / version
+    directory.mkdir(parents=True, exist_ok=False)
+    shutil.copyfile(target, directory / "previous-validation_latest.json")
+os.replace(temp, target)
+PY
+      then
+        :
+      else
+        [[ "$validation" -ne 0 ]] || validation=1
+      fi
+    else
+      run_cmd integrated_band_profile_validate "$PY" \
+        analysis/validate_integrated_band_profile.py "$out" \
+        >"$out/validation_latest.json" || validation=$?
+    fi
+  else
+    validation=1
+  fi
+  # Exit 3 means every scheduled run reached a retained experimental outcome,
+  # including unfavorable or inconclusive outcomes.
+  if [[ ( "$ec" -ne 0 && "$ec" -ne 3 ) || "$validation" -ne 0 ]]; then
+    echo "FAIL integrated_band_profile exit=$ec validation=$validation" \
+      >>"$OUT_ROOT/meta/failures.log"
+    [[ "$ec" -eq 0 || "$ec" -eq 3 ]] && ec="$validation"
+    return "$ec"
+  fi
+  require_files integrated_band_profile "$out/latest_attempt.json" "$out/validation_latest.json"
+  if [[ "$ec" -eq 3 ]]; then
+    record_attempt integrated_band_profile "completed_with_experimental_findings" \
+      "intact evidence retained; see validation_latest.json"
+    log "integrated_band_profile collection complete; experimental findings are recorded in $out/validation_latest.json"
+  fi
+  mark_done integrated_band_profile
+}
+
+stage_provisioning_validation() {
+  refuse_published_tree
+  require_freeze
+  if [[ $# -gt 0 ]]; then
+    die "provisioning_validation uses a fixed design; configure PROVISIONING_VALIDATION_SEED"
+  fi
+  [[ "$SMOKE" == "0" ]] || die "provisioning_validation requires the frozen 60-deployment design"
+  local out="$OUT_ROOT/15_provisioning_validation"
+  local seed="${PROVISIONING_VALIDATION_SEED:-204242}"
+  [[ "$(realpath -m "$out")" == "$OUT_ROOT/15_provisioning_validation" ]] \
+    || die "provisioning_validation output must not be a symbolic link"
+  [[ "$seed" =~ ^[0-9]+$ ]] || die "invalid PROVISIONING_VALIDATION_SEED: $seed"
+
+  # Verify the campaign freeze and preserve the original selection limits.
+  "$PY" - "$OUT_ROOT/meta/protocol_frozen.json" "$P4_STARTUP" "$P4_PROV" \
+      "$P4_GRANT_P95" "$P4_MEM" <<'PY'
+import json, sys
+from pathlib import Path
+frozen = json.loads(Path(sys.argv[1]).read_text())
+limits = [float(v) for v in sys.argv[2:]]
+expected = [60.0, 1.5, 1000.0, 2048.0]
+recorded = frozen.get("params", {}).get("P4", {})
+actual = [recorded.get(k) for k in (
+    "startup_sec", "provisioning_sec", "grant_batch_p95_ms", "memory_mb"
+)]
+if limits != expected or actual != expected:
+    raise SystemExit("ERROR: provisioning_validation requires the original calibration limits")
+PY
+
+  local args=(
+    --out-dir "$out"
+    --seed "$seed"
+    --image "$IMAGE_TAG"
+    --certs-dir "$CERTS_DIR"
+  )
+  args+=(--image-id "$(image_id)")
+  if [[ "$DRY_RUN" == "1" ]]; then
+    run_cmd provisioning_validation "$PY" benchmarks/load/provisioning_validation.py \
+      "${args[@]}" --plan-only
+    return 0
+  fi
+
+  if stage_done provisioning_validation; then
+    require_files provisioning_validation "$out/plan.json" \
+      "$out/container_concurrency_runs.csv" "$out/container_concurrency_manifest.json" \
+      "$out/grant_batches.csv"
+    "$PY" benchmarks/load/provisioning_validation.py \
+      --out-dir "$out" --seed "$seed" --image-id "$(image_id)" --verify-complete
+    log "provisioning_validation already done"
+    return 0
+  fi
+
+  if [[ "${PREPARE_ONLY:-0}" == "1" ]]; then
+    run_cmd provisioning_validation "$PY" benchmarks/load/provisioning_validation.py \
+      "${args[@]}" --prepare-only
+    record_attempt provisioning_validation "prepared_only" "seed=$seed"
+    return 0
+  fi
+
+  if ! git diff --quiet HEAD --; then
+    die "provisioning_validation requires committed tracked files"
+  fi
+  if [[ "${RESUME:-0}" == "1" ]]; then
+    [[ -f "$out/plan.json" ]] || die "cannot resume without a frozen plan: $out/plan.json"
+    args+=(--resume)
+  elif [[ -d "$out/attempts" ]]; then
+    die "provisioning_validation already has executions; use RESUME=1"
+  fi
+  if [[ -n "${RECOVER_IMAGE_MISMATCH:-}" ]]; then
+    [[ "${RESUME:-0}" == "1" ]] || die "RECOVER_IMAGE_MISMATCH requires RESUME=1"
+    args+=(--recover-image-mismatch "$RECOVER_IMAGE_MISMATCH")
+  fi
+
+  local ec=0
+  run_cmd provisioning_validation "$PY" benchmarks/load/provisioning_validation.py \
+    "${args[@]}" || ec=$?
+  if [[ "$ec" -ne 0 ]]; then
+    mkdir -p "$OUT_ROOT/meta"
+    echo "FAIL provisioning_validation exit=$ec" >>"$OUT_ROOT/meta/failures.log"
+    return "$ec"
+  fi
+  require_files provisioning_validation "$out/plan.json" \
+    "$out/container_concurrency_runs.csv" "$out/container_concurrency_manifest.json" \
+    "$out/grant_batches.csv"
+  "$PY" benchmarks/load/provisioning_validation.py \
+    --out-dir "$out" --seed "$seed" --image-id "$(image_id)" --verify-complete
+  mark_done provisioning_validation
+}
+
+stage_persistent_mtls_revocation() {
+  refuse_published_tree
+  require_freeze
+  if [[ $# -gt 0 ]]; then
+    die "configure persistent_mtls_revocation with PERSISTENT_MTLS_REPETITIONS, PERSISTENT_MTLS_SCENARIOS and PERSISTENT_MTLS_PAL_WAIT_SEC"
+  fi
+  [[ "$SMOKE" == "0" ]] || die "set PERSISTENT_MTLS_REPETITIONS to change the number of repetitions"
+  local out="$OUT_ROOT/16_persistent_mtls_revocation"
+  local repetitions="${PERSISTENT_MTLS_REPETITIONS:-10}"
+  local scenarios="${PERSISTENT_MTLS_SCENARIOS:-A,B,C}"
+  local pal_wait="${PERSISTENT_MTLS_PAL_WAIT_SEC:-10}"
+  [[ "$(realpath -m "$out")" == "$OUT_ROOT/16_persistent_mtls_revocation" ]] \
+    || die "persistent_mtls_revocation output must not be a symbolic link"
+  [[ "$repetitions" =~ ^[1-9][0-9]*$ ]] || die "invalid PERSISTENT_MTLS_REPETITIONS: $repetitions"
+  [[ "$scenarios" =~ ^[ABC](,[ABC])*$ ]] || die "invalid PERSISTENT_MTLS_SCENARIOS: $scenarios"
+  [[ "$pal_wait" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "invalid PERSISTENT_MTLS_PAL_WAIT_SEC: $pal_wait"
+
+  "$PY" - "$OUT_ROOT/meta/protocol_frozen.json" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+frozen = json.loads(Path(sys.argv[1]).read_text())
+hashes = frozen.get("script_sha256", {})
+for name in (
+    "benchmarks/load/persistent_mtls_revocation_bench.py",
+    "benchmarks/load/common.py",
+    "benchmarks/load/cert_matrix_bench.py",
+    "benchmarks/load/tls_mtls_overhead_bench.py",
+    "benchmarks/load/provisioning_validation.py",
+    "tests/test_tls_persistent_revocation.py",
+):
+    if hashes.get(name) != hashlib.sha256(Path(name).read_bytes()).hexdigest():
+        raise SystemExit(f"ERROR: frozen campaign does not match {name}")
+PY
+
+  local selected=()
+  IFS=',' read -r -a selected <<< "$scenarios"
+  local args=(
+    --out-dir "$out"
+    --image "$IMAGE_TAG"
+    --image-id "$(image_id)"
+    --repetitions "$repetitions"
+    --pal-wait-sec "$pal_wait"
+    --scenarios "${selected[@]}"
+  )
+  if [[ "$DRY_RUN" == "1" ]]; then
+    run_cmd persistent_mtls_revocation "$PY" benchmarks/load/persistent_mtls_revocation_bench.py \
+      "${args[@]}" --plan-only
+    return 0
+  fi
+  if stage_done persistent_mtls_revocation; then
+    require_files persistent_mtls_revocation "$out/plan.json" "$out/summary.csv" "$out/manifest.json"
+    "$PY" benchmarks/load/persistent_mtls_revocation_bench.py "${args[@]}" --verify-complete
+    log "persistent_mtls_revocation already done"
+    return 0
+  fi
+  if [[ "${PREPARE_ONLY:-0}" == "1" ]]; then
+    run_cmd persistent_mtls_revocation "$PY" benchmarks/load/persistent_mtls_revocation_bench.py \
+      "${args[@]}" --prepare-only
+    record_attempt persistent_mtls_revocation "prepared_only" "repetitions=$repetitions scenarios=$scenarios"
+    return 0
+  fi
+  if ! git diff --quiet HEAD --; then
+    die "persistent_mtls_revocation requires committed tracked files"
+  fi
+  if [[ "${RESUME:-0}" == "1" ]]; then
+    [[ -f "$out/plan.json" ]] || die "cannot resume without a frozen plan: $out/plan.json"
+    args+=(--resume)
+  elif [[ -d "$out/attempts" ]]; then
+    die "persistent_mtls_revocation already has executions; use RESUME=1"
+  fi
+
+  local ec=0
+  run_cmd persistent_mtls_revocation "$PY" benchmarks/load/persistent_mtls_revocation_bench.py \
+    "${args[@]}" || ec=$?
+  if [[ "$ec" -ne 0 ]]; then
+    mkdir -p "$OUT_ROOT/meta"
+    echo "FAIL persistent_mtls_revocation exit=$ec" >>"$OUT_ROOT/meta/failures.log"
+    return "$ec"
+  fi
+  require_files persistent_mtls_revocation "$out/plan.json" "$out/summary.csv" "$out/manifest.json"
+  "$PY" benchmarks/load/persistent_mtls_revocation_bench.py \
+    --out-dir "$out" --image "$IMAGE_TAG" --image-id "$(image_id)" \
+    --repetitions "$repetitions" --pal-wait-sec "$pal_wait" \
+    --scenarios "${selected[@]}" --verify-complete
+  mark_done persistent_mtls_revocation
+}
+
+stage_readiness_polling_sensitivity() {
+  refuse_published_tree
+  require_freeze
+  local stage=readiness_polling_sensitivity out="$OUT_ROOT/17_readiness_polling_sensitivity"
+  [[ $# == 0 && "$SMOKE" == 0 ]] || die "$stage requires the fixed full design"
+  [[ "$(realpath -m "$out")" == "$out" ]] || die "invalid campaign directory: $out"
+  local cmd=("$PY" benchmarks/load/readiness_polling_sensitivity.py
+             --out-dir "$out" --image "$IMAGE_TAG" --certs-dir "$CERTS_DIR")
+  if stage_done "$stage"; then
+    "${cmd[@]}" --verify-complete
+    return
+  fi
+  local mode=()
+  case "${PREPARE_ONLY:-0}:${RESUME:-0}" in
+    1:0) mode=(--prepare-only) ;;
+    0:1) mode=(--resume) ;;
+    0:0) ;;
+    *) die "use PREPARE_ONLY=1 or RESUME=1 separately" ;;
+  esac
+  run_cmd "$stage" "${cmd[@]}" "${mode[@]}" || return $?
+  [[ "$DRY_RUN" == 1 || "${PREPARE_ONLY:-0}" == 1 ]] && return 0
+  require_files "$stage" "$out/plan.json" "$out/manifest.json" "$out/runs.csv" "$out/probes.csv"
+  "${cmd[@]}" --verify-complete
+  mark_done "$stage"
+}
+
 stage_offline_selection() {
   require_freeze
   stage_done offline_selection && return 0
@@ -939,7 +1295,8 @@ stage_status() {
            boundary robustness winnforum coldstart lifecycle tls persistence factorial \
            process_concurrency container_concurrency container_per_agent \
            sustained colocated recovery k5_validation k3_validation offline_selection \
-           analyze checksums; do
+           integrated_band_profile provisioning_validation persistent_mtls_revocation \
+           readiness_polling_sensitivity analyze checksums; do
     if stage_done "$s"; then echo "DONE $s"; else echo "TODO $s"; fi
   done
 }
@@ -1010,6 +1367,10 @@ case "$STAGE" in
   k5_validation) stage_k5_validation ;;
   k3_validation) stage_k3_validation ;;
   offline_selection) stage_offline_selection ;;
+  integrated_band_profile) stage_integrated_band_profile "$@" ;;
+  provisioning_validation) stage_provisioning_validation "$@" ;;
+  persistent_mtls_revocation) stage_persistent_mtls_revocation "$@" ;;
+  readiness_polling_sensitivity) stage_readiness_polling_sensitivity "$@" ;;
   analyze|validate) stage_analyze ;;
   checksums) stage_checksums ;;
   status) stage_status ;;

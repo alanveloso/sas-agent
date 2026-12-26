@@ -28,8 +28,8 @@ def slug(text: str) -> str:
     return s.strip("-") or "run"
 
 
-def new_campaign_id(label: str = "article") -> str:
-    """e.g. 2026-08-01_article-eval"""
+def new_campaign_id(label: str = "evaluation") -> str:
+    """e.g. 2026-08-01_evaluation"""
     return f"{utc_stamp_day()}_{slug(label)}"
 
 
