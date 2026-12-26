@@ -573,7 +573,8 @@ METRIC_DEFINITIONS = {
     ),
     "operational_recovery_s": (
         "intervention start until all previously registered and granted population devices "
-        "have registrations and issued grants on the replacement"
+        "have registrations and issued grants on the replacement; includes the separately "
+        "recorded initial-state verification and excludes post-replacement validation"
     ),
     "authorization_recovery_s": (
         "intervention start until all previously authorized population devices are authorized "
@@ -596,9 +597,29 @@ METRIC_DEFINITIONS = {
         "harness-known interval from closing admission until authorization recovery; "
         "0 for a preserved instance because no withdrawal was performed"
     ),
+    "initial_state_verification_s": (
+        "duration of the read-only SQLite inspection before registration; it is recorded "
+        "separately and remains included in the elapsed recovery time experienced by devices"
+    ),
+    "replacement_identity": (
+        "CBSD identifiers are deterministic and may be reused by a new generation; "
+        "registration identity is distinguished by instance and generation, and grant "
+        "identity by the server-issued grant identifier"
+    ),
     "observed_unavailability": (
         "bounds derived from discrete independent probes; absence of observed failures "
-        "does not establish that exact downtime is zero"
+        "does not establish that exact downtime is zero; endpoint and SAS observations "
+        "are counted separately; an unsent SAS probe is an unobserved sample and does "
+        "not contribute to SAS successes, failures, episodes or coverage"
+    ),
+    "temporal_coverage_fraction": (
+        "logical-agent coverage is the span between the first and last valid SAS probes "
+        "divided by the operational window; the overall probe-cycle coverage and endpoint "
+        "coverage are recorded separately in availability"
+    ),
+    "population_operation": (
+        "client-observed counts of registered and authorized population devices at each "
+        "probe cycle, independent of endpoint and SAS service availability"
     ),
     "preserved_vs_reestablished": (
         "preserved registrations and grants retain the same identifiers on the same instance; "
@@ -758,20 +779,61 @@ def availability_summary(
         ),
         "request_ids": [p.get("sequence") for p in selected],
     }
+    result["sas_not_sent_no_registered_device"] = sum(
+        p.get("sas_request_sent") is False
+        and p.get("sas_error") == "no_registered_population_device"
+        for p in selected
+    )
+    population_samples = [p for p in selected if "population_authorized" in p]
+    result["population_operation"] = {
+        "samples": len(population_samples),
+        "without_registered_population": (
+            sum(p.get("population_registered") == 0 for p in population_samples)
+            if population_samples else None
+        ),
+        "without_authorized_population": (
+            sum(p.get("population_authorized") == 0 for p in population_samples)
+            if population_samples else None
+        ),
+        "minimum_registered": (
+            min(p["population_registered"] for p in population_samples)
+            if population_samples else None
+        ),
+        "minimum_authorized": (
+            min(p["population_authorized"] for p in population_samples)
+            if population_samples else None
+        ),
+    }
     for dimension in ("endpoint", "sas"):
         key = f"{dimension}_available"
+
+        def observed(p: dict[str, Any]) -> bool:
+            if dimension == "sas" and p.get("sas_request_sent") is False:
+                return False
+            return isinstance(p.get(key), bool)
+
+        known = [p for p in selected if observed(p)]
         episodes = []
         i = 0
         while i < len(selected):
-            if selected[i].get(key) is not False:
+            if not observed(selected[i]) or selected[i].get(key) is not False:
                 i += 1
                 continue
             first = i
-            while i + 1 < len(selected) and selected[i + 1].get(key) is False:
+            while (
+                i + 1 < len(selected) and observed(selected[i + 1])
+                and selected[i + 1].get(key) is False
+            ):
                 i += 1
             last = i
-            previous = selected[first - 1] if first > 0 else None
-            following = selected[last + 1] if last + 1 < len(selected) else None
+            previous = next(
+                (selected[j] for j in range(first - 1, -1, -1) if observed(selected[j])),
+                None,
+            )
+            following = next(
+                (selected[j] for j in range(last + 1, len(selected)) if observed(selected[j])),
+                None,
+            )
             lower = max(
                 0.0,
                 selected[last]["start_monotonic_s"] - selected[first]["end_monotonic_s"],
@@ -783,13 +845,14 @@ def availability_summary(
                 "last_unavailable_utc": selected[last].get("start_utc"),
                 "lower_bound_s": lower,
                 "upper_bound_s": max(0.0, upper_end - upper_start),
+                "upper_start_monotonic_s": upper_start,
+                "upper_end_monotonic_s": upper_end,
                 "bounded_before": previous is not None and previous.get(key) is True,
                 "bounded_after": following is not None and following.get(key) is True,
                 "planned": all(p.get("planned_transition") for p in selected[first:last + 1]),
                 "samples": last - first + 1,
             })
             i += 1
-        known = [p for p in selected if p.get(key) is not None]
         unavailable = sum(p.get(key) is False for p in known)
         unexpected = sum(
             p.get(key) is False and not p.get("planned_transition") for p in known
@@ -801,19 +864,38 @@ def availability_summary(
             status = "no_failure_observed"
         else:
             status = "insufficient_data"
+        dim_times = [start] + [
+            (p["start_monotonic_s"] + p["end_monotonic_s"]) / 2.0 for p in known
+        ] + [end]
+        # Merge overlapping uncertainty intervals caused by unobserved samples.
+        upper_total = 0.0
+        covered_until = start
+        for e in episodes:
+            lo = max(covered_until, e["upper_start_monotonic_s"])
+            hi = e["upper_end_monotonic_s"]
+            upper_total += max(0.0, hi - lo)
+            covered_until = max(covered_until, hi)
         result[dimension] = {
             "status": status,
+            "valid_observations": len(known),
+            "unobserved_samples": len(selected) - len(known),
             "available_samples": sum(p.get(key) is True for p in known),
             "unavailable_samples": unavailable if known else None,
             "unexpected_unavailable_samples": unexpected if known else None,
             "sufficient_observations": sufficient,
+            "max_observation_gap_s": max(
+                max(0.0, b - a) for a, b in zip(dim_times, dim_times[1:])
+            ),
+            "temporal_coverage_fraction": (
+                (known[-1]["end_monotonic_s"] - known[0]["start_monotonic_s"])
+                / (end - start)
+                if known and end > start else (0.0 if not known else None)
+            ),
             "episodes": episodes,
             "observed_unavailability_lower_bound_s": (
                 sum(e["lower_bound_s"] for e in episodes) if unavailable else None
             ),
-            "observed_unavailability_upper_bound_s": (
-                sum(e["upper_bound_s"] for e in episodes) if unavailable else None
-            ),
+            "observed_unavailability_upper_bound_s": upper_total if unavailable else None,
             "exact_unavailability_s": None,
         }
     return result

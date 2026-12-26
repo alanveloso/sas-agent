@@ -143,7 +143,11 @@ try:
             "transmit_expire_time": tx, "authorized": bool(authorized),
             "authorization_source_id": source,
         }
-    print(json.dumps({"registrations": regs, "grants": grants, "grant_details": details}))
+    all_grants = [r[0] for r in c.execute("SELECT grant_id FROM grants ORDER BY grant_id")]
+    print(json.dumps({
+        "registrations": regs, "grants": grants, "grant_details": details,
+        "all_grant_ids": all_grants,
+    }))
 finally:
     c.close()
 """
@@ -481,7 +485,10 @@ def has_system_observation(
         return True
     return any(
         not p.get("planned_transition")
-        and (p.get("endpoint_available") is False or p.get("sas_available") is False)
+        and (
+            p.get("endpoint_available") is False
+            or (p.get("sas_request_sent") is not False and p.get("sas_available") is False)
+        )
         for p in availability
     )
 
@@ -1256,6 +1263,7 @@ class IntegratedRun:
                 instance=inst, attribution="band_profile",
             )
 
+        fresh_start = stamp()
         fresh = self.read_db(inst)
         self.rec.check(
             "fresh_state",
@@ -1264,9 +1272,54 @@ class IntegratedRun:
                 "registrations": len(fresh["registrations"]),
                 "grants": len(fresh["grants"]),
             },
-            None if fresh is None else not fresh["registrations"] and not fresh["grants"],
+            None if fresh is None else (
+                not fresh["registrations"] and not fresh["grants"]
+                and not fresh.get("all_grant_ids")
+            ),
             instance=inst, attribution="execution_infrastructure",
         )
+        if r.generation == 1:
+            # The consistent SQLite snapshot covers every previous registration and
+            # grant, making additional protocol probes before registration redundant.
+            baseline = (self.intervention.get("before") or {}).get(inst.agent) or {}
+            previous_devices = baseline.get("devices")
+            if previous_devices is None:
+                self.rec.check(
+                    "replacement:previous_identity_available", True, False, None,
+                    instance=inst, attribution="harness",
+                )
+            else:
+                old_regs = {
+                    d.get("recorded_cbsd_id") or d["cbsd_id"]
+                    for d in previous_devices
+                    if d.get("recorded_cbsd_id") or d["cbsd_id"]
+                }
+                old_grants = {d["grant_id"] for d in previous_devices if d["grant_id"]}
+                present_regs = (
+                    None if fresh is None else sorted(old_regs.intersection(fresh["registrations"]))
+                )
+                present_grants = (
+                    None if fresh is None else sorted(
+                        old_grants.intersection(fresh.get("all_grant_ids", fresh["grants"]))
+                    )
+                )
+                self.rec.check(
+                    "replacement:previous_registration_absent", [], present_regs,
+                    None if present_regs is None else not present_regs,
+                    instance=inst, attribution="execution_infrastructure",
+                )
+                self.rec.check(
+                    "replacement:previous_grant_absent", [], present_grants,
+                    None if present_grants is None else not present_grants,
+                    instance=inst, attribution="execution_infrastructure",
+                )
+        fresh_end = stamp()
+        inst.timing["initial_state_verification"] = {
+            "start": fresh_start,
+            "end": fresh_end,
+            "duration_s": duration(fresh_start, fresh_end),
+            "included_in_recovery": r.generation == 1,
+        }
 
         t = time.perf_counter()
         for path, payload in (
@@ -1311,14 +1364,6 @@ class IntegratedRun:
             }
             inst.transition_complete = True
         self.start_heartbeats(inst)
-
-        if r.generation == 1:
-            # Verify isolation from previous state after recording population recovery.
-            previous = next(
-                i for i in self.all_instances
-                if i.agent == inst.agent and i.resource.generation == 0
-            )
-            self.verify_previous_state_absent(previous, inst)
 
         auxiliary = [inst.devices[-1], inst.devices[-2], inst.devices[-3]]
         self.register(inst, auxiliary, "auxiliary_registration")
@@ -1716,37 +1761,124 @@ class IntegratedRun:
     # ---------- intervention ----------
 
     def verify_previous_state_absent(self, old: Instance, new: Instance) -> None:
+        """Verify the new generation after recovery; CBSD identifiers may be reused."""
         baseline = (self.intervention.get("before") or {}).get(old.agent) or {}
-        previous = next(
-            (
-                d for d in baseline.get("devices", [])
-                if d["role"] == "population" and d["cbsd_id"]
-            ),
-            None,
-        )
-        saved = (
-            {"cbsd_id": previous["cbsd_id"], "grant_id": previous["grant_id"]}
-            if previous is not None else None
-        )
-        if not saved or not saved.get("cbsd_id"):
+        previous_devices = baseline.get("devices") or []
+        candidates = [
+            d for d in previous_devices
+            if d["role"] == "population" and d["cbsd_id"]
+        ]
+        previous = next((d for d in candidates if d["grant_id"]), None)
+        if previous is None and candidates:
+            previous = candidates[0]
+        if previous is None:
             self.rec.check(
                 "replacement:previous_identity_available", True, False, None,
                 instance=new, attribution="harness",
             )
             return
-        self.expect(
-            "replacement:previous_registration_absent", new, "spectrumInquiry",
-            self.inquiry_item(new, saved["cbsd_id"]), 103, old,
+
+        recovery = new.timing.get("recovery_snapshot") or {}
+        current_devices = recovery.get("devices") or []
+        current = next(
+            (
+                d for d in current_devices
+                if d["index"] == previous["index"]
+                and d["serial"] == previous["serial"]
+                and d["role"] == previous["role"]
+            ),
+            None,
         )
-        if saved.get("grant_id"):
+        db = self.read_db(new)
+        current_id = current.get("cbsd_id") if current else None
+        new_generation = (
+            old.resource.instance_id != new.resource.instance_id
+            and old.resource.volume != new.resource.volume
+            and old.container_id != new.container_id
+            and recovery.get("instance_id") == new.resource.instance_id
+            and recovery.get("generation") == new.resource.generation
+            and current is not None
+            and current.get("instance_id") == new.resource.instance_id
+            and current.get("generation") == new.resource.generation
+        )
+        registered = bool(
+            new_generation and current_id and db is not None
+            and current_id in db["registrations"]
+        )
+        self.rec.check(
+            "replacement:registration_in_new_generation",
+            {"instance_id": new.resource.instance_id, "generation": new.resource.generation,
+             "registered": True},
+            {
+                "logical_device": {
+                    "index": previous["index"], "serial": previous["serial"],
+                    "role": previous["role"],
+                },
+                "previous_instance_id": old.resource.instance_id,
+                "previous_generation": old.resource.generation,
+                "previous_cbsd_id": previous["cbsd_id"],
+                "instance_id": new.resource.instance_id,
+                "generation": new.resource.generation,
+                "cbsd_id": current_id,
+                "same_cbsd_id": bool(current_id and current_id == previous["cbsd_id"]),
+                "persisted": None if db is None else current_id in db["registrations"],
+            },
+            None if db is None else registered,
+            instance=new, attribution="execution_infrastructure",
+        )
+
+        old_grants = {d["grant_id"] for d in previous_devices if d["grant_id"]}
+        inherited = (
+            None if db is None else sorted(
+                old_grants.intersection(db.get("all_grant_ids", db["grants"]))
+            )
+        )
+        self.rec.check(
+            "replacement:previous_grants_not_inherited", [], inherited,
+            None if inherited is None else not inherited,
+            instance=new, attribution="execution_infrastructure",
+        )
+
+        if current_id:
             self.expect(
-                "replacement:previous_grant_absent", new, "heartbeat",
+                "replacement:current_registration_valid", new, "spectrumInquiry",
+                self.inquiry_item(new, current_id), 0,
+            )
+        if previous["grant_id"]:
+            # heartbeat_service returns 103 when the (grantId, cbsdId) pair is absent.
+            self.expect(
+                "replacement:previous_grant_heartbeat_rejected", new, "heartbeat",
                 {
-                    "cbsdId": saved["cbsd_id"],
-                    "grantId": saved["grant_id"],
+                    "cbsdId": current_id or previous["cbsd_id"],
+                    "grantId": previous["grant_id"],
                     "operationState": "AUTHORIZED",
                 },
                 103, old,
+            )
+        if previous["grant_id"] or (current and current.get("grant_id")):
+            new_grant = current.get("grant_id") if current else None
+            detail = (
+                db.get("grant_details", {}).get(new_grant)
+                if db is not None and new_grant else None
+            )
+            authorized = bool(
+                current and new_grant and new_grant not in old_grants
+                and current.get("authorization_state") == "AUTHORIZED"
+                and db is not None and db["grants"].get(new_grant) == current_id
+                and detail and detail.get("authorized")
+            )
+            self.rec.check(
+                "replacement:new_grant_authorized",
+                {"new_grant": True, "authorization_state": "AUTHORIZED"},
+                {
+                    "previous_grant_id": previous["grant_id"],
+                    "grant_id": new_grant,
+                    "cbsd_id": current_id,
+                    "authorization_state": current.get("authorization_state") if current else None,
+                    "persisted": detail,
+                },
+                None if db is None else authorized,
+                instance=new, attribution="combined",
             )
 
     def retire(self, inst: Instance) -> dict[str, Any]:
@@ -1893,13 +2025,18 @@ class IntegratedRun:
             )
 
         planned_before = planned()
+        now = datetime.now(timezone.utc)
         with inst.lock:
-            cbsd = next(
-                (
-                    d.cbsd_id for d in inst.devices.values()
-                    if d.role == "population" and d.cbsd_id
-                ),
-                None,
+            population = [d for d in inst.devices.values() if d.role == "population"]
+            cbsd = next((d.cbsd_id for d in population if d.cbsd_id), None)
+            registered_count = sum(bool(d.cbsd_id) for d in population)
+            authorized_count = sum(
+                bool(
+                    d.cbsd_id and d.active and d.grant_id and d.state == "AUTHORIZED"
+                    and d.grant_expire is not None and d.grant_expire > now
+                    and d.transmit_expire is not None and d.transmit_expire > now
+                )
+                for d in population
             )
         start = stamp()
         endpoint_available = False
@@ -1936,11 +2073,18 @@ class IntegratedRun:
                 sas_error = f"{type(exc).__name__}: {exc}"
                 sas_available = False
         else:
-            # No registered population device exists yet on the replacement.
-            # This is recorded separately from an observed SAS rejection.
-            sas_available = False
+            # No Spectrum Inquiry is sent, so SAS availability was not observed.
+            sas_available = None
             sas_error = "no_registered_population_device"
         end = stamp()
+        if not cbsd:
+            sas_observation = "no_registered_population_device"
+        elif sas_available is True:
+            sas_observation = "available"
+        elif sas_available is False:
+            sas_observation = "unavailable"
+        else:
+            sas_observation = "not_observed"
         return self.rec.append("availability", {
             **inst.identity(),
             "endpoint": inst.base,
@@ -1952,6 +2096,10 @@ class IntegratedRun:
             "endpoint_http_status": endpoint_status,
             "endpoint_error": endpoint_error,
             "sas_available": sas_available,
+            "sas_request_sent": bool(cbsd),
+            "sas_observation": sas_observation,
+            "population_registered": registered_count,
+            "population_authorized": authorized_count,
             "sas_http_status": sas_status,
             "sas_response_code": sas_code,
             "sas_error": sas_error,
@@ -2037,6 +2185,7 @@ class IntegratedRun:
             procedure["provisioning_end"] = replacement.timing.get("provisioned") or stamp()
             procedure["post_validation_start"] = stamp()
             try:
+                self.verify_previous_state_absent(previous, replacement)
                 self.enforce(replacement)
             finally:
                 procedure["post_validation_end"] = stamp()
@@ -2204,6 +2353,12 @@ class IntegratedRun:
                 "previous_stopped": withdrawal.get("stopped"),
                 "replacement_provisioning_start": timing.get("start"),
                 "authenticated_readiness": timing.get("ready"),
+                "initial_state_verification_start": (
+                    timing.get("initial_state_verification") or {}
+                ).get("start"),
+                "initial_state_verification_end": (
+                    timing.get("initial_state_verification") or {}
+                ).get("end"),
                 "first_valid_sas": timing.get("first_sas"),
                 "population_recovered": operational,
                 "authorization_recovered": authorized,
@@ -2268,6 +2423,9 @@ class IntegratedRun:
                 "admission_to_first_sas_s": duration(
                     withdrawal.get("admission_closed"), timing.get("first_sas")
                 ),
+                "initial_state_verification_s": (
+                    timing.get("initial_state_verification") or {}
+                ).get("duration_s"),
             }
             self._set_device_metrics(entry, state)
             entry["affected_devices"] = (
@@ -2515,13 +2673,15 @@ class IntegratedRun:
             logical["auxiliary_requests"] = summarize(groups["auxiliary"])
             logical["other_requests"] = summarize(groups["other"])
             logical["availability"] = availability
-            logical["temporal_coverage_fraction"] = availability["temporal_coverage_fraction"]
+            # Compare coverage of actual SAS observations; endpoint coverage is separate.
+            logical["temporal_coverage_fraction"] = availability["sas"]["temporal_coverage_fraction"]
             sufficient = (
                 availability["endpoint"]["sufficient_observations"]
                 and availability["sas"]["sufficient_observations"]
             )
             logical["observation_status"] = "sufficient" if sufficient else "insufficient_data"
             logical["authorization_observation"] = {
+                "population_operation": availability["population_operation"],
                 "successful_population_heartbeats_during": population["successful_heartbeats"],
                 "authorizations_preserved": logical.get("authorizations_preserved"),
                 "devices_reauthorized": logical.get("devices_reauthorized"),

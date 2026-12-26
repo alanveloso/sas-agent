@@ -537,6 +537,7 @@ class ReplacementTests(HarnessTestCase):
             stack.enter_context(patch.object(run, "retire", side_effect=retire))
             stack.enter_context(patch.object(run, "provision", side_effect=provision))
             stack.enter_context(patch.object(run, "enforce", side_effect=enforce))
+            stack.enter_context(patch.object(run, "verify_previous_state_absent"))
             stack.enter_context(patch.object(run, "start_probes"))
             stack.enter_context(patch.object(run, "start_availability"))
             self.config["observation_timeout_sec"] = 0.000001
@@ -1119,6 +1120,8 @@ class ReviewCorrectionTests(HarnessTestCase):
         row = run.availability_once("A", client)
         self.assertFalse(row["endpoint_available"])
         self.assertFalse(row["sas_available"])
+        self.assertTrue(row["sas_request_sent"])
+        self.assertEqual(row["sas_observation"], "unavailable")
         self.assertTrue(row["planned_transition"])
         self.assertEqual(inst.tasks, 0)
 
@@ -1242,6 +1245,280 @@ class ReviewReplacementTests(ReplacementTests):
             self.assertEqual(logical["grants_preserved"], 0)
             self.assertEqual(logical["grants_reestablished"], 2)
             self.assertEqual(logical["devices_reauthorized"], 2)
+
+
+class RegistrationGenerationTests(HarnessTestCase):
+    def scenario(self, *, inherited: bool = False) -> tuple:
+        run = self.make_run()
+        old = self.instance(run, "A")
+        old.container_id = "old-container"
+        run.intervention = {
+            "before": {"A": {**old.identity(), "devices": run.device_snapshot(old)}}
+        }
+        new = run.new_instance("A", 1)
+        db = {"registrations": [], "grants": {}, "grant_details": {}, "all_grant_ids": []}
+        if inherited:
+            d = old.devices[0]
+            db["registrations"].append(d.cbsd_id)
+            db["grants"][d.grant_id] = d.cbsd_id
+            db["all_grant_ids"].append(d.grant_id)
+            db["grant_details"][d.grant_id] = {"authorized": True}
+        order = []
+        counter = [0]
+
+        def read_db(inst):
+            order.append(("db", len(db["registrations"])))
+            return copy.deepcopy(db)
+
+        def post(url, json=None):
+            if "/admin/" in url:
+                return httpx.Response(200, json={})
+            operation = url.rsplit("/", 1)[-1]
+            items = json[f"{operation}Request"]
+            order.append((operation, [i.get("cbsdId") for i in items]))
+            results = []
+            future = (datetime.now(timezone.utc) + timedelta(seconds=300)).isoformat()
+            for item in items:
+                cid = item.get("cbsdId")
+                result = {"response": {"responseCode": 0}}
+                if operation == "registration":
+                    cid = f"{item['fccId']}/{item['cbsdSerialNumber']}"
+                    if cid not in db["registrations"]:
+                        db["registrations"].append(cid)
+                    result["cbsdId"] = cid
+                elif operation == "grant":
+                    counter[0] += 1
+                    gid = f"grant/new-{counter[0]}"
+                    db["grants"][gid] = cid
+                    db["all_grant_ids"].append(gid)
+                    db["grant_details"][gid] = {"authorized": False}
+                    result.update({
+                        "grantId": gid, "heartbeatInterval": 60,
+                        "grantExpireTime": future,
+                    })
+                elif operation == "heartbeat":
+                    gid = item.get("grantId")
+                    if db["grants"].get(gid) != cid:
+                        result = {"response": {"responseCode": 103}}
+                    else:
+                        db["grant_details"][gid]["authorized"] = True
+                        result.update({"heartbeatInterval": 60, "transmitExpireTime": future})
+                elif operation == "spectrumInquiry":
+                    if cid not in db["registrations"]:
+                        result = {"response": {"responseCode": 103}}
+                results.append(result)
+            return httpx.Response(200, json={f"{operation}Response": results})
+
+        client = Mock()
+        client.post.side_effect = post
+        configuration = {
+            "image_id": run.image_id,
+            "environment": {
+                "SAS_DATABASE_PATH": new.resource.database_path,
+                "BAND_PROFILE": new.profile.profile_id,
+                "SAS_TLS_CLIENT_AUTH": "required",
+                "BAND_PROFILE_FILE": "/config/band_profile.json",
+            },
+            "mounts": [{
+                "type": "volume", "name": new.resource.volume, "destination": "/data",
+            }],
+        }
+
+        def command(args, **kwargs):
+            return subprocess.CompletedProcess(
+                [], 0, common.sha256_file(Path(new.resource.profile_path)) + "\n", ""
+            )
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(run.docker, "create_volume"))
+            stack.enter_context(patch.object(run, "docker_start", return_value="new-container"))
+            stack.enter_context(patch.object(bench, "wait_http_200", return_value=(True, 1, None)))
+            stack.enter_context(patch.object(bench.httpx, "Client", return_value=client))
+            stack.enter_context(patch.object(run.docker, "owned", return_value={}))
+            stack.enter_context(patch.object(run.docker, "command", side_effect=command))
+            stack.enter_context(patch.object(bench, "container_configuration",
+                                             return_value=configuration))
+            stack.enter_context(patch.object(run, "read_db", side_effect=read_db))
+            stack.enter_context(patch.object(run, "start_heartbeats"))
+            run.provision(new)
+        run.verify_previous_state_absent(old, new)
+        checks = {c["check"]: c for c in run.rec.snapshot("checks")}
+        return run, old, new, db, order, checks
+
+    def test_same_cbsd_id_in_independent_generations(self) -> None:
+        run, old, new, db, order, checks = self.scenario()
+        self.assertEqual(old.devices[0].cbsd_id, new.devices[0].cbsd_id)
+        self.assertEqual(old.devices[0].serial, new.devices[0].serial)
+        self.assertNotEqual(old.resource.instance_id, new.resource.instance_id)
+        check = checks["replacement:registration_in_new_generation"]
+        self.assertEqual(check["status"], "pass")
+        self.assertTrue(check["observed"]["same_cbsd_id"])
+        self.assertEqual(check["observed"]["generation"], 1)
+        comparison = evidence.compare_devices(
+            run.intervention["before"]["A"], new.timing["recovery_snapshot"]
+        )["population"]
+        self.assertEqual(comparison["registrations_reestablished"], 2)
+        self.assertEqual(comparison["registrations_preserved"], 0)
+
+    def test_previous_state_is_checked_before_new_registration(self) -> None:
+        run, old, new, db, order, checks = self.scenario()
+        self.assertEqual(order[0], ("db", 0))
+        self.assertEqual(checks["fresh_state"]["status"], "pass")
+        self.assertEqual(checks["replacement:previous_registration_absent"]["status"], "pass")
+        self.assertEqual(checks["replacement:previous_grant_absent"]["status"], "pass")
+        first_registration = next(
+            r["sequence"] for r in run.rec.snapshot("requests")
+            if r["operation"] == "registration"
+        )
+        self.assertLess(
+            checks["replacement:previous_registration_absent"]["sequence"],
+            first_registration,
+        )
+        timing = new.timing["initial_state_verification"]
+        self.assertTrue(timing["included_in_recovery"])
+        self.assertLessEqual(
+            timing["end"]["monotonic_s"], new.timing["population_granted"]["monotonic_s"]
+        )
+
+    def test_registered_identifier_is_valid_after_replacement(self) -> None:
+        _, _, new, _, _, checks = self.scenario()
+        check = checks["replacement:current_registration_valid"]
+        self.assertEqual(check["status"], "pass")
+        self.assertEqual(check["observed"]["codes"], [0])
+
+    def test_previous_grant_does_not_authorize_new_generation(self) -> None:
+        run, old, new, _, _, checks = self.scenario()
+        check = checks["replacement:previous_grant_heartbeat_rejected"]
+        self.assertEqual(check["status"], "pass")
+        self.assertEqual(check["observed"]["codes"], [103])
+        self.assertEqual(checks["replacement:previous_grants_not_inherited"]["status"], "pass")
+        request = next(
+            r for r in run.rec.snapshot("requests")
+            if r["sequence"] == check["request_ids"][0]
+        )
+        self.assertEqual(request["request_items"][0]["grantId"], old.devices[0].grant_id)
+        self.assertGreaterEqual(
+            request["start_monotonic_s"],
+            new.timing["authorization_complete"]["monotonic_s"],
+        )
+
+    def test_new_grant_is_authorized(self) -> None:
+        _, old, new, _, _, checks = self.scenario()
+        check = checks["replacement:new_grant_authorized"]
+        self.assertEqual(check["status"], "pass")
+        self.assertNotEqual(old.devices[0].grant_id, new.devices[0].grant_id)
+        self.assertEqual(check["observed"]["authorization_state"], "AUTHORIZED")
+
+    def test_inherited_state_is_detected(self) -> None:
+        _, _, _, _, _, checks = self.scenario(inherited=True)
+        self.assertEqual(checks["fresh_state"]["status"], "fail")
+        self.assertEqual(checks["replacement:previous_registration_absent"]["status"], "fail")
+        self.assertEqual(checks["replacement:previous_grant_absent"]["status"], "fail")
+        self.assertEqual(checks["replacement:previous_grants_not_inherited"]["status"], "fail")
+        self.assertEqual(
+            checks["replacement:previous_grant_heartbeat_rejected"]["status"], "fail"
+        )
+
+
+class UnobservedAvailabilityTests(HarnessTestCase):
+    def unregistered_probe(self) -> dict:
+        run = self.make_run()
+        inst = run.new_instance("A", 1)
+        inst.transition_complete = True
+        client = Mock()
+        client.get.return_value = httpx.Response(200, json={})
+        row = run.availability_once("A", client)
+        client.get.assert_called_once_with(f"{inst.base}/ready")
+        client.post.assert_not_called()
+        return row
+
+    @staticmethod
+    def probe(t: float, *, endpoint: bool = True, sas: bool | None = True) -> dict:
+        return {
+            "sequence": int(t),
+            "start_monotonic_s": t,
+            "end_monotonic_s": t + 0.1,
+            "endpoint_available": endpoint,
+            "sas_available": sas,
+            "sas_request_sent": sas is not None,
+            "sas_error": "no_registered_population_device" if sas is None else None,
+            "planned_transition": False,
+        }
+
+    def test_probe_without_registered_device(self) -> None:
+        row = self.unregistered_probe()
+        self.assertIsNone(row["sas_available"])
+        self.assertFalse(row["sas_request_sent"])
+        self.assertEqual(row["sas_error"], "no_registered_population_device")
+        self.assertEqual(row["sas_observation"], "no_registered_population_device")
+        self.assertEqual(row["population_registered"], 0)
+        self.assertEqual(row["population_authorized"], 0)
+
+    def test_endpoint_available_without_registered_population(self) -> None:
+        row = self.unregistered_probe()
+        self.assertTrue(row["endpoint_available"])
+        report = evidence.availability_summary(
+            [row], row["start_monotonic_s"], row["end_monotonic_s"] + 1,
+            probe_interval=1, min_observations=1,
+        )
+        self.assertEqual(report["endpoint"]["status"], "no_failure_observed")
+        self.assertEqual(report["sas"]["status"], "insufficient_data")
+        self.assertEqual(report["population_operation"]["without_registered_population"], 1)
+        self.assertEqual(report["population_operation"]["without_authorized_population"], 1)
+
+    def test_unobserved_sas_does_not_create_unavailability(self) -> None:
+        probes = [
+            self.probe(10, sas=None),
+            self.probe(11, sas=True),
+            self.probe(12, sas=None),
+            self.probe(13, sas=None),
+        ]
+        report = evidence.availability_summary(
+            probes, 10, 14, probe_interval=1, min_observations=1,
+        )
+        sas = report["sas"]
+        self.assertEqual(sas["available_samples"], 1)
+        self.assertEqual(sas["unavailable_samples"], 0)
+        self.assertEqual(sas["episodes"], [])
+        self.assertEqual(sas["valid_observations"], 1)
+        self.assertEqual(sas["unobserved_samples"], 3)
+        self.assertEqual(report["sas_not_sent_no_registered_device"], 3)
+        self.assertAlmostEqual(sas["temporal_coverage_fraction"], 0.1 / 4)
+        self.assertFalse(bench.has_system_observation([], [], [], probes))
+
+        probes[0] = self.probe(10, sas=False)
+        report = evidence.availability_summary(
+            probes, 10, 14, probe_interval=1, min_observations=1,
+        )
+        episode = report["sas"]["episodes"][0]
+        self.assertEqual(episode["samples"], 1)
+        self.assertTrue(episode["bounded_after"])
+        self.assertAlmostEqual(episode["upper_bound_s"], 1.1)
+
+    def test_endpoint_and_sas_sufficiency_are_independent(self) -> None:
+        probes = [
+            self.probe(10, sas=None),
+            self.probe(11, sas=None),
+            self.probe(12, sas=True),
+        ]
+        report = evidence.availability_summary(
+            probes, 10, 14, probe_interval=1, min_observations=2,
+        )
+        self.assertTrue(report["endpoint"]["sufficient_observations"])
+        self.assertEqual(report["endpoint"]["valid_observations"], 3)
+        self.assertFalse(report["sas"]["sufficient_observations"])
+        self.assertEqual(report["sas"]["valid_observations"], 1)
+
+        runs = ReviewCorrectionTests.pair(self)
+        for run in runs:
+            logical = run["intervention"]["logical_agents"]["A"]
+            logical["temporal_coverage_fraction"] = report["sas"]["temporal_coverage_fraction"]
+            logical["observation_status"] = "insufficient_data"
+        row = ReviewCorrectionTests.metric(
+            evidence.compare_runs(runs), "A.temporal_coverage_fraction"
+        )
+        self.assertFalse(row["eligible"])
+        self.assertIn("insufficient_observations", row["ineligibility_reason"])
 
 
 if __name__ == "__main__":

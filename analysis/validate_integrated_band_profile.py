@@ -117,6 +117,28 @@ def validate(path: Path) -> dict[str, Any]:
                             and inst["agent"] == row.get("agent"),
                             f"{key}: invalid availability association",
                         )
+                        if "sas_request_sent" in row:
+                            sent = row["sas_request_sent"]
+                            available = row.get("sas_available")
+                            if sent is False:
+                                valid = (
+                                    available is None
+                                    and row.get("sas_http_status") is None
+                                    and row.get("sas_response_code") is None
+                                    and bool(row.get("sas_error"))
+                                    and row.get("sas_observation") in (
+                                        "no_registered_population_device", "not_observed"
+                                    )
+                                )
+                            else:
+                                valid = (
+                                    sent is True
+                                    and isinstance(available, bool)
+                                    and row.get("sas_observation") == (
+                                        "available" if available else "unavailable"
+                                    )
+                                )
+                            require(valid, f"{key}: inconsistent SAS availability observation")
             require("run.json" in sums, f"{key}: missing checksum for run.json")
         require(seen == scheduled, "not all scheduled runs are recorded")
     except (OSError, ValueError, KeyError, TypeError) as exc:
