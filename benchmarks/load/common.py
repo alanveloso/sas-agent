@@ -470,6 +470,7 @@ class DockerRunSpec:
     remove_existing: bool = True
     timeout_sec: float = 120
     publish_host: str | None = None
+    pull_never: bool = False
 
 
 def docker_rm(name: str) -> None:
@@ -505,6 +506,8 @@ def docker_run(spec: DockerRunSpec) -> str:
         "-e",
         f"BAND_PROFILE={spec.band_profile}",
     ]
+    if spec.pull_never:
+        cmd.append("--pull=never")
     if spec.band_profile_file is not None:
         profile_host = str(spec.band_profile_file.expanduser().resolve())
         cmd += [
