@@ -29,6 +29,38 @@ Instrumentação de latência: `SAS_TIMING=1` (desligada por padrão na app).
 
 > Prefer `./scripts/evaluate.sh` for the laboratory evaluation workflow. `run_campaign.py` remains a low-level benchkit runner writing under `artifacts/raw/`.
 
+## Sensibilidade do polling de readiness (P1-02)
+
+Estágio opcional, fora de `all`. Em uma árvore limpa, use uma imagem local, a
+porta 19717 livre e um `OUT_ROOT` novo. Mantenha os certificados fora da saída.
+
+```bash
+export OUT_ROOT="$PWD/evidence/runs/readiness-polling"
+export CERTS_DIR=/path/to/harness/certs IMAGE_TAG=sas-agent:article
+./scripts/evaluate.sh preflight
+./scripts/evaluate.sh freeze
+PREPARE_ONLY=1 ./scripts/evaluate.sh readiness_polling_sensitivity
+# Após conferir o plano, ou para retomar uma coleta interrompida:
+RESUME=1 ./scripts/evaluate.sh readiness_polling_sensitivity
+.venv/bin/python analysis/readiness_polling_sensitivity.py \
+  --campaign "$OUT_ROOT/17_readiness_polling_sensitivity" \
+  --out-dir "$OUT_ROOT/17_readiness_polling_sensitivity_analysis"
+```
+
+São 20 pares por perfil (CBRS e ANATEL), com ordem balanceada e semente
+304242. A espera de 10 ou 50 ms começa **após** uma sonda malsucedida.
+Cada implantação usa um contêiner e SQLite novos, sem aquecimento nem limpeza
+de caches do host. O tempo funcional inclui a autorização administrativa e
+termina no recebimento da única Registration se a resposta for válida.
+
+Conserve `meta/protocol_frozen.json` junto à campanha. A análise exige as
+mesmas versões dos scripts de coleta e perfis. `runs.csv` e `probes.csv`
+preservam todas as tentativas; `retained` distingue as observações científicas.
+Somente falhas anteriores à medição, sem retorno do Docker nem sondas, admitem
+nova tentativa explícita. Se uma interrupção abrupta deixar uma tentativa
+sem desfecho ou artefatos divergentes, preserve a pasta para revisão manual.
+Use uma saída de análise nova a cada execução.
+
 ## Validação independente de provisionamento
 
 Estágio opcional, excluído de `all`: cenário A, 1500 dispositivos, K=1, 3 e 5,

@@ -79,6 +79,7 @@ Stages (run independently; resume via STAGE_*_DONE):
   sustained colocated recovery
   k5_validation k3_validation offline_selection
   integrated_band_profile provisioning_validation persistent_mtls_revocation (opt-in; excluded from all)
+  readiness_polling_sensitivity (opt-in; excluded from all)
   analyze validate checksums
   status dry-run all
 
@@ -264,7 +265,8 @@ stage_freeze() {
   for early in coldstart lifecycle tls persistence factorial \
                process_concurrency container_concurrency container_per_agent \
                sustained colocated recovery k5_validation k3_validation \
-               integrated_band_profile provisioning_validation persistent_mtls_revocation; do
+               integrated_band_profile provisioning_validation persistent_mtls_revocation \
+               readiness_polling_sensitivity; do
     if stage_done "$early"; then
       die "cannot freeze after stage $early already DONE — freeze must precede definitive experiments"
     fi
@@ -286,6 +288,9 @@ files = [
   "benchmarks/load/provisioning_validation.py","analysis/provisioning_validation.py",
   "benchmarks/load/lifecycle_decomp_bench.py",
   "benchmarks/load/unified_coldstart.py",
+  "benchmarks/load/readiness_polling_sensitivity.py","analysis/statistics.py",
+  "analysis/readiness_polling_sensitivity.py","analysis/provisioning_uncertainty.py",
+  "benchmarks/profiles/cbrs_winnforum.json","benchmarks/profiles/br_anatel_privativa.json",
   "benchmarks/load/http_mtls_sqlite_recovery_campaign.py",
   "benchmarks/load/factorial_provisioning_bench.py",
   "benchmarks/load/persistence_modes_bench.py",
@@ -1047,6 +1052,32 @@ PY
   mark_done persistent_mtls_revocation
 }
 
+stage_readiness_polling_sensitivity() {
+  refuse_published_tree
+  require_freeze
+  local stage=readiness_polling_sensitivity out="$OUT_ROOT/17_readiness_polling_sensitivity"
+  [[ $# == 0 && "$SMOKE" == 0 ]] || die "$stage requires the fixed full design"
+  [[ "$(realpath -m "$out")" == "$out" ]] || die "invalid campaign directory: $out"
+  local cmd=("$PY" benchmarks/load/readiness_polling_sensitivity.py
+             --out-dir "$out" --image "$IMAGE_TAG" --certs-dir "$CERTS_DIR")
+  if stage_done "$stage"; then
+    "${cmd[@]}" --verify-complete
+    return
+  fi
+  local mode=()
+  case "${PREPARE_ONLY:-0}:${RESUME:-0}" in
+    1:0) mode=(--prepare-only) ;;
+    0:1) mode=(--resume) ;;
+    0:0) ;;
+    *) die "use PREPARE_ONLY=1 or RESUME=1 separately" ;;
+  esac
+  run_cmd "$stage" "${cmd[@]}" "${mode[@]}" || return $?
+  [[ "$DRY_RUN" == 1 || "${PREPARE_ONLY:-0}" == 1 ]] && return 0
+  require_files "$stage" "$out/plan.json" "$out/manifest.json" "$out/runs.csv" "$out/probes.csv"
+  "${cmd[@]}" --verify-complete
+  mark_done "$stage"
+}
+
 stage_offline_selection() {
   require_freeze
   stage_done offline_selection && return 0
@@ -1211,7 +1242,8 @@ stage_status() {
            boundary robustness winnforum coldstart lifecycle tls persistence factorial \
            process_concurrency container_concurrency container_per_agent \
            sustained colocated recovery k5_validation k3_validation offline_selection \
-           integrated_band_profile provisioning_validation persistent_mtls_revocation analyze checksums; do
+           integrated_band_profile provisioning_validation persistent_mtls_revocation \
+           readiness_polling_sensitivity analyze checksums; do
     if stage_done "$s"; then echo "DONE $s"; else echo "TODO $s"; fi
   done
 }
@@ -1285,6 +1317,7 @@ case "$STAGE" in
   integrated_band_profile) stage_integrated_band_profile "$@" ;;
   provisioning_validation) stage_provisioning_validation "$@" ;;
   persistent_mtls_revocation) stage_persistent_mtls_revocation "$@" ;;
+  readiness_polling_sensitivity) stage_readiness_polling_sensitivity "$@" ;;
   analyze|validate) stage_analyze ;;
   checksums) stage_checksums ;;
   status) stage_status ;;

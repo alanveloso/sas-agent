@@ -52,6 +52,7 @@ Campaign stages (resume via STAGE_*_DONE under OUT_ROOT):
   sustained colocated recovery
   k5_validation k3_validation offline_selection
   integrated_band_profile provisioning_validation persistent_mtls_revocation (opt-in; excluded from all)
+  readiness_polling_sensitivity (opt-in; excluded from all)
   analyze checksums status dry-run all
 
 Collection / analysis:
@@ -154,7 +155,7 @@ case "$CMD" in
   rebuild-manifest|manifest) cmd_rebuild_manifest ;;
   winnforum) cmd_winnforum ;;
   # Campaign runner stages (including in-campaign winnforum parse/harness stage)
-  preflight|freeze|inventory|unittest|security_tests|isolation|cert_matrix|boundary|robustness|coldstart|lifecycle|tls|persistence|factorial|process_concurrency|container_concurrency|container_per_agent|sustained|colocated|recovery|k5_validation|k3_validation|offline_selection|integrated_band_profile|provisioning_validation|persistent_mtls_revocation|analyze|checksums|status|dry-run|all|winnforum-stage)
+  preflight|freeze|inventory|unittest|security_tests|isolation|cert_matrix|boundary|robustness|coldstart|lifecycle|tls|persistence|factorial|process_concurrency|container_concurrency|container_per_agent|sustained|colocated|recovery|k5_validation|k3_validation|offline_selection|integrated_band_profile|provisioning_validation|persistent_mtls_revocation|readiness_polling_sensitivity|analyze|checksums|status|dry-run|all|winnforum-stage)
     stage="$CMD"
     [[ "$CMD" == "winnforum-stage" ]] && stage="winnforum"
     exec bash "$CAMPAIGN" "$stage" "$@"
