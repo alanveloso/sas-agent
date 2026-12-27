@@ -274,25 +274,49 @@ class MeasurementTests(unittest.TestCase):
             b.derive(a)
 
     def test_transport_failure_retained_even_if_cleanup_fails(self):
-        plan = b.design()
+        plan = dict(b.design(), image_id=IMAGE)
         a = attempt(plan["schedule"][0])
 
         def fail(record, *_):
+            self.assertEqual(record["stage"], "preparation")
+            self.assertEqual(record["thermal_sha256"], "hash")
+            self.assertTrue(record["startup_utc"])
             record.update(t0=10.0, t_docker_return=10.1, container_id="container",
                           trace=success_trace(record["wait_ms"]), t_ready_wait_return=10.5,
                           stage="user_id", t_admin_start=10.51)
             raise httpx.ConnectError("mTLS")
 
-        with mock.patch.object(b.c, "build_mtls_context"), \
-                mock.patch.object(b.c, "wait_thermal_gate", return_value={"passed": True}), \
+        with mock.patch.object(b.c, "build_mtls_context") as context, \
+                mock.patch.object(b.c, "wait_thermal_gate", return_value={"passed": True}) as gate, \
                 mock.patch.object(b.c, "sha256_file", return_value="hash"), \
-                mock.patch.object(b, "measure", side_effect=fail), \
-                mock.patch.object(b, "cleanup", side_effect=RuntimeError("late")):
+                mock.patch.object(b, "measure", side_effect=fail) as measure, \
+                mock.patch.object(b, "cleanup", side_effect=RuntimeError("late")) as cleanup, \
+                mock.patch.object(b.subprocess, "run",
+                                  side_effect=AssertionError("subprocess forbidden")) as process:
             b.collect(a, Path("."), plan, Path("."))
+        process.assert_not_called()
+        context.assert_called_once_with(Path("."))
+        gate.assert_called_once()
+        measure.assert_called_once()
+        record, spec, ctx, measured_plan = measure.call_args.args
+        self.assertIs(record, a)
+        self.assertEqual(spec.image, IMAGE)
+        self.assertIs(ctx, context.return_value)
+        self.assertIs(measured_plan, plan)
+        cleanup.assert_called_once_with(a, capture=True)
+        self.assertEqual(a["stage"], "user_id")
+        self.assertEqual(a["error"], "ConnectError: mTLS")
         self.assertEqual(a["outcome"], "transport_failure")
-        self.assertTrue(a["secondary_errors"])
+        self.assertEqual(a["secondary_errors"], ["cleanup: RuntimeError: late"])
         self.assertTrue(b.retained(a))
-        self.assertEqual(b.derive(a)[0]["cold_start_total_ms"], 500)
+        self.assertEqual(a["trace"], success_trace(a["wait_ms"]))
+        row, probes = b.derive(a)
+        self.assertEqual(row["cold_start_total_ms"], 500)
+        self.assertAlmostEqual(row["ready_response_observed_ms"], 460)
+        self.assertEqual(row["startup"], a["trace"]["body"]["startup"])
+        self.assertTrue(probes[-1]["ok"])
+        self.assertEqual(row["outcome"], "transport_failure")
+        self.assertTrue(row["retained"])
 
 
 class EvidenceTests(unittest.TestCase):

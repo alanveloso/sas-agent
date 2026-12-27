@@ -824,13 +824,65 @@ class ProvisioningValidationTests(unittest.TestCase):
         self.assertEqual(
             pv.persistence_evidence([inspected], 1), "inspected_equivalent_connection",
         )
-        self.add()
-        summary = self.summary(analysis.analyze(self.out))
+        planned = [d for d in self.plan["schedule"] if d["k_containers"] == 3]
+        self.assertEqual(len(planned), 20)
+        records = []
+
+        def add_planned(deployment):
+            record = self.add(deployment["repeat"], 3)
+            instances = record["capture"]["instances"]
+            self.assertEqual(len(instances), 3)
+            self.assertEqual(
+                pv.persistence_evidence(instances, 3), "inspected_equivalent_connection")
+            self.assertEqual(
+                record["row"]["persistence_evidence"], "inspected_equivalent_connection")
+            self.assertEqual(
+                pv.evaluate_run(record["row"])["constraints"]["persistence"], "pass")
+            records.append(record)
+
+        add_planned(planned[0])
+        partial = analysis.analyze(self.out)
+        summary = self.summary(partial)
+        self.assertEqual(summary["planned_deployments"], 20)
+        self.assertEqual(summary["observed_deployments"], 1)
+        self.assertEqual(summary["constraint_persistence"], "inconclusive")
+        self.assertEqual(
+            summary["persistence_evidence"], {"inspected_equivalent_connection": 1})
+        self.assertEqual(summary["persistence_durability"], "not_demonstrated")
+
+        for deployment in planned[1:]:
+            add_planned(deployment)
+        self.assertEqual(
+            [r["row"]["repeat"] for r in records], [d["repeat"] for d in planned])
+        self.assertEqual(len({r["row"]["repeat"] for r in records}), 20)
+        self.assertEqual(len({r["deployment_id"] for r in records}), 20)
+        for record, deployment in zip(records, planned):
+            self.assertEqual(record["deployment_id"], deployment["deployment_id"])
+            self.assertEqual(record["row"]["device_seed"], deployment["device_seed"])
+            self.assertEqual(
+                record["row"]["population_sha256"], deployment["population_sha256"])
+
+        result = analysis.analyze(self.out)
+        summary = self.summary(result)
+        self.assertEqual(summary["planned_deployments"], 20)
+        self.assertEqual(summary["observed_deployments"], 20)
         self.assertEqual(summary["constraint_persistence"], "pass")
         self.assertEqual(
-            summary["persistence_evidence"], {"inspected_equivalent_connection": 1},
+            summary["persistence_evidence"], {"inspected_equivalent_connection": 20},
         )
         self.assertEqual(summary["persistence_durability"], "not_demonstrated")
+        details = [d for d in result["deployments"]
+                   if d["phase"] == "independent_validation"]
+        self.assertEqual(len(details), 20)
+        for detail in details:
+            self.assertEqual(detail["constraint_persistence"], "pass")
+            self.assertEqual(
+                detail["persistence_evidence"], "inspected_equivalent_connection")
+        self.assertFalse(result["collection_complete"])
+        self.assertEqual(self.plan["planned_deployments"], 60)
+        for k in (1, 5):
+            self.assertEqual(
+                self.summary(result, k)["constraint_persistence"], "inconclusive")
 
     def test_37_incompatible_persistence_pragma(self):
         inspected = instance("synthetic")

@@ -278,11 +278,12 @@ class Trace(_Trace):
 def endpoint_key(obs: dict[str, Any]) -> tuple | None:
     local, remote = obs.get("local_address"), obs.get("remote_address")
     inode = obs.get("socket_inode")
-    if not local or not remote or inode is None:
+    instance, generation = obs.get("server_instance"), obs.get("server_generation")
+    if not local or not remote or inode is None or not instance or generation is None:
         return None
     return (
         tuple(local), tuple(remote), inode,
-        obs.get("server_instance"), obs.get("server_generation"),
+        instance, generation,
     )
 
 
@@ -343,6 +344,9 @@ def continuity(requests: list[dict[str, Any]]) -> bool | None:
     base = requests[0]
     key = endpoint_key(base)
     unknown = not valid_baseline(base)
+    fields = ("server_instance", "server_generation", "local_address",
+              "remote_address", "socket_inode")
+    known = {field: base.get(field) for field in fields}
     for previous, current in zip(requests, requests[1:]):
         if (
             current.get("tcp_connections_started", 0)
@@ -350,9 +354,10 @@ def continuity(requests: list[dict[str, Any]]) -> bool | None:
             or current.get("connection_classification") == "automatic_reconnection"
         ):
             return False
-        for field in ("server_instance", "server_generation", "local_address",
-                      "remote_address", "socket_inode"):
-            before, after = base.get(field), current.get(field)
+        for field in fields:
+            before, after = known[field], current.get(field)
+            if before is None and after is not None:
+                known[field] = after
             if before is None or after is None:
                 unknown = True
             elif (
@@ -360,12 +365,13 @@ def continuity(requests: list[dict[str, Any]]) -> bool | None:
                 if field in ("local_address", "remote_address") else before != after
             ):
                 return False
+        current_key = endpoint_key(current)
         if (
-            base.get("transport_id") and current.get("transport_id")
+            key is not None and current_key is not None
+            and base.get("transport_id") and current.get("transport_id")
             and base["transport_id"] != current["transport_id"]
         ):
             return False
-        current_key = endpoint_key(current)
         if key is not None and current_key is not None and current_key != key:
             return False
         a, b = previous.get("connection_id"), current.get("connection_id")
@@ -579,11 +585,11 @@ def validate_pki(certs: Path, certificates: dict[str, Any]) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             fail(f"{name}.cert was not issued by the laboratory CA")
         try:
-            constraints = cert.get_extension_for_class(x509.BasicConstraints).value
+            constraints = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
             if name == "ca":
                 purpose_ok = constraints.ca
             else:
-                usage = cert.get_extension_for_class(x509.ExtendedKeyUsage).value
+                usage = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
                 expected = (
                     ExtendedKeyUsageOID.SERVER_AUTH if name == "server"
                     else ExtendedKeyUsageOID.CLIENT_AUTH
@@ -592,7 +598,7 @@ def validate_pki(certs: Path, certificates: dict[str, Any]) -> dict[str, Any]:
                 if name != "server":
                     policies = {
                         p.policy_identifier for p in
-                        cert.get_extension_for_class(x509.CertificatePolicies).value
+                        cert.extensions.get_extension_for_class(x509.CertificatePolicies).value
                     }
                     purpose_ok = purpose_ok and role_sas in policies and role_zone not in policies
         except x509.ExtensionNotFound:

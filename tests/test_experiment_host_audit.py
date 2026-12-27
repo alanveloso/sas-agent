@@ -1661,9 +1661,9 @@ class DockerInventoryCompatibilityTests(unittest.TestCase):
         return SimpleNamespace(total=200 * (1 << 30), used=100 * (1 << 30), free=100 * (1 << 30))
 
     def inventory(self):
-        self.host.run = MethodType(audit.Host.run, self.host)
         fake_stat = SimpleNamespace(S_ISSOCK=lambda mode: True, S_ISREG=stat.S_ISREG)
-        with mock.patch.dict(os.environ, {"DOCKER_HOST": "", "DOCKER_CONTEXT": ""}), \
+        with mock.patch.object(self.host, "run", new=MethodType(audit.Host.run, self.host)), \
+                mock.patch.dict(os.environ, {"DOCKER_HOST": "", "DOCKER_CONTEXT": ""}), \
                 mock.patch.object(audit.subprocess, "run", side_effect=self.fake_docker), \
                 mock.patch.object(audit.subprocess, "Popen",
                                   side_effect=AssertionError("real subprocess forbidden")), \
@@ -1676,6 +1676,23 @@ class DockerInventoryCompatibilityTests(unittest.TestCase):
             docker = audit.docker_inventory(self.host, "sas-agent:evaluation", [19717])
         self.current["docker"] = docker
         return docker
+
+    def test_inventory_restores_original_git_mock(self):
+        original = self.host.run
+        self.inventory()
+        self.assertIs(self.host.run, original)
+        baseline = audit.load_historical(self.host)
+        self.assertEqual(baseline["campaigns"][audit.CAMPAIGNS[0]]["fields"]["git.commit"]["value"],
+                         COMMIT)
+        self.assertEqual(self.host.run(["git", "branch", "--show-current"]), "main")
+        self.assertIn(["git", "branch", "--show-current"], self.commands)
+
+        with mock.patch.object(audit, "docker_inventory", side_effect=RuntimeError("synthetic")):
+            with self.assertRaisesRegex(RuntimeError, "synthetic"):
+                self.inventory()
+        self.assertIs(self.host.run, original)
+        with self.assertRaisesRegex(AssertionError, "real subprocess forbidden"):
+            audit.subprocess.run(["git", "status"])
 
     def assert_essential_inventory(self, docker):
         self.assertIs(docker["available"], True)

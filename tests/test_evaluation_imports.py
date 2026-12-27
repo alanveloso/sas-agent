@@ -97,7 +97,10 @@ if mode != "legacy_paths":
     duplicates = {str(path): names for path, names in seen.items() if len(names) > 1}
     assert not duplicates, duplicates
     for path, names in seen.items():
-        expected = ".".join(path.relative_to(root).with_suffix("").parts)
+        parts = path.relative_to(root).with_suffix("").parts
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        expected = ".".join(parts)
         assert names == [expected], (str(path), names, expected)
 
     statistics = sys.modules.get("statistics")
