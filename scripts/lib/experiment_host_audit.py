@@ -1202,18 +1202,37 @@ def docker_inventory(host: Host, image: str, ports: list[int]) -> dict[str, Any]
     version = host.json_cmd(["docker", "version", "--format",
                              '{"client":{{if .Client}}{{json .Client.Version}}{{else}}null{{end}},'
                              '"server":{{if .Server}}{{json .Server.Version}}{{else}}null{{end}}}'])
+    # Essential fields establish daemon availability, storage and locality.
     info = host.json_cmd(["docker", "info", "--format", template({
         "server_version": ".ServerVersion", "root_dir": ".DockerRootDir",
-        "cgroup_version": ".CgroupVersion", "cgroup_driver": ".CgroupDriver",
-        "storage_driver": ".Driver", "logging_driver": ".LoggingDriver",
-        "cpus": ".NCPU", "memory_bytes": ".MemTotal", "security": ".SecurityOptions",
-        "default_runtime": ".DefaultRuntime",
-        "memory_limit": ".MemoryLimit", "swap_limit": ".SwapLimit",
-        "cpu_cfs_quota": ".CpuCfsQuota", "pids_limit": ".PidsLimit",
+        "security": ".SecurityOptions",
         "kernel_version": ".KernelVersion", "os_type": ".OSType",
         "operating_system": ".OperatingSystem", "architecture": ".Architecture",
         "name": ".Name",
     })])
+    optional_fields = {
+        "cgroup_version": ".CgroupVersion", "cgroup_driver": ".CgroupDriver",
+        "storage_driver": ".Driver", "logging_driver": ".LoggingDriver",
+        "cpus": ".NCPU", "memory_bytes": ".MemTotal",
+        "default_runtime": ".DefaultRuntime",
+        "memory_limit": ".MemoryLimit", "swap_limit": ".SwapLimit",
+        "cpu_cfs_quota": ".CPUCfsQuota", "pids_limit": ".PidsLimit",
+    }
+    optional_status: dict[str, str] = {}
+    if isinstance(info, dict):
+        info = dict(info)
+        optional = host.json_cmd(["docker", "info", "--format", template(optional_fields)])
+        if not isinstance(optional, dict):
+            # Isolate unsupported fields without discarding the essential inventory.
+            optional = {}
+            for key, field in optional_fields.items():
+                single = host.json_cmd(["docker", "info", "--format", template({key: field})])
+                if isinstance(single, dict) and key in single:
+                    optional[key] = single[key]
+        for key in optional_fields:
+            value = optional.get(key)
+            info[key] = value
+            optional_status[key] = "unavailable" if value is None else "available"
     result: dict[str, Any] = {
         "available": isinstance(info, dict), "context": context,
         "client_version": version.get("client") if isinstance(version, dict) else None,
@@ -1243,6 +1262,7 @@ def docker_inventory(host: Host, image: str, ports: list[int]) -> dict[str, Any]
         "resources": {k: info.get(k) for k in (
             "cpus", "memory_bytes", "default_runtime",
             "memory_limit", "swap_limit", "cpu_cfs_quota", "pids_limit")},
+        "optional_fields_status": optional_status,
     })
 
     root_dir = info.get("root_dir")
@@ -2547,6 +2567,15 @@ def evaluate(current: dict[str, Any], frozen: dict[str, Any],
         "Docker daemon on the monitored host",
         "Verifique manualmente o contexto Docker ativo; a campanha experimental requer "
         "um daemon local, rootful ou rootless, no computador monitorado.")
+    unavailable_optional = [
+        name for name, state in (docker.get("optional_fields_status") or {}).items()
+        if state == "unavailable"
+    ]
+    if unavailable_optional:
+        add("docker_optional_fields", unavailable_optional, None,
+            "optional Docker inventory fields available",
+            "Registre a indisponibilidade dos campos opcionais do Docker ao comparar os ambientes.",
+            mandatory=False)
     differences = locality.get("configuration_differences") or []
     if differences:
         add("docker_configuration", differences, False,

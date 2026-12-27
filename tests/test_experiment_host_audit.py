@@ -12,6 +12,7 @@ import inspect
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -20,7 +21,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1410,6 +1411,267 @@ class HostAuditTests(unittest.TestCase):
         self.current["docker"]["image_tag"] = "sas-agent:historical"
         self.assert_frozen("failed")
         self.assertEqual(protocol.read_bytes(), before)
+
+
+
+class DockerInventoryCompatibilityTests(unittest.TestCase):
+    write = HostAuditTests.write
+    syswrite = HostAuditTests.syswrite
+    write_history = HostAuditTests.write_history
+    snapshot = HostAuditTests.snapshot
+    sample = HostAuditTests.sample
+    ready = HostAuditTests.ready
+    freeze = HostAuditTests.freeze
+    record_historical_image_tags = HostAuditTests.record_historical_image_tags
+
+    def setUp(self):
+        HostAuditTests.setUp(self)
+        self.docker_setup()
+
+    def docker_setup(self):
+        self.write(self.host.p("/var/run/docker.sock"), "")
+        self.host.p("/synthetic/docker").mkdir(parents=True, exist_ok=True)
+        self.endpoint = "unix:///var/run/docker.sock"
+        self.daemon_error = None
+        self.unsupported = set()
+        self.image_present = True
+        self.image_id = IMAGE
+        self.docker_calls = []
+        self.fields = {
+            ".ServerVersion": "29.10.2",
+            ".DockerRootDir": "/synthetic/docker",
+            ".SecurityOptions": [],
+            ".KernelVersion": "6.17.0-test",
+            ".OSType": "linux",
+            ".OperatingSystem": "Ubuntu",
+            ".Architecture": "x86_64",
+            ".Name": "synthetic-host",
+            ".CgroupVersion": "2",
+            ".CgroupDriver": "systemd",
+            ".Driver": "overlayfs",
+            ".LoggingDriver": "json-file",
+            ".NCPU": 16,
+            ".MemTotal": 8192,
+            ".DefaultRuntime": "runc",
+            ".MemoryLimit": True,
+            ".SwapLimit": True,
+            ".CPUCfsQuota": True,
+            ".PidsLimit": True,
+        }
+
+    def fake_docker(self, args, **kwargs):
+        self.docker_calls.append(list(args))
+        self.assertTrue(audit.Host.allowed(args), args)
+
+        def done(stdout="", stderr="", code=0):
+            return subprocess.CompletedProcess(args, code, stdout, stderr)
+
+        if args == ["docker", "context", "show"]:
+            return done("default\n")
+        if args[:3] == ["docker", "context", "inspect"]:
+            return done(self.endpoint + "\n") if self.endpoint else done(code=1)
+        if args[:2] == ["docker", "version"]:
+            server = None if self.daemon_error else "29.10.2"
+            return done(json.dumps({"client": "29.10.2", "server": server}))
+        if args[:2] == ["findmnt"]:
+            return done("ext4\n")
+        if self.daemon_error:
+            return done(stderr=self.daemon_error, code=1)
+        if args[:2] == ["docker", "info"]:
+            requested = re.findall(r'"([^"]+)":\{\{json (\.[A-Za-z]+)\}\}', args[3])
+            self.assertTrue(requested)
+            data = {}
+            for key, field in requested:
+                if field not in self.fields or field in self.unsupported:
+                    return done(stderr=f"can't evaluate field {field}", code=1)
+                data[key] = self.fields[field]
+            return done(json.dumps(data))
+        if args[:3] == ["docker", "image", "inspect"]:
+            if not self.image_present:
+                return done(stderr="No such image", code=1)
+            return done(json.dumps({"id": self.image_id, "digests": []}))
+        if args[:2] == ["docker", "ps"]:
+            return done("")
+        raise AssertionError(f"unexpected command: {args}")
+
+    def inventory(self):
+        self.host.run = MethodType(audit.Host.run, self.host)
+        fake_stat = SimpleNamespace(S_ISSOCK=lambda mode: True, S_ISREG=stat.S_ISREG)
+        with mock.patch.dict(os.environ, {"DOCKER_HOST": "", "DOCKER_CONTEXT": ""}), \
+                mock.patch.object(audit.subprocess, "run", side_effect=self.fake_docker), \
+                mock.patch.object(audit, "stat", fake_stat), \
+                mock.patch.object(audit.platform, "release", return_value="6.17.0-test"), \
+                mock.patch.object(audit.platform, "machine", return_value="x86_64"), \
+                mock.patch.object(audit.platform, "node", return_value="synthetic-host"), \
+                mock.patch.object(audit.platform, "system", return_value="Linux"):
+            docker = audit.docker_inventory(self.host, "sas-agent:evaluation", [19717])
+        self.current["docker"] = docker
+        return docker
+
+    def assert_essential_inventory(self, docker):
+        self.assertIs(docker["available"], True)
+        self.assertEqual(docker["server_version"], "29.10.2")
+        self.assertIs(docker["daemon_local"], True)
+        self.assertEqual(docker["image_id"], IMAGE)
+        self.assertEqual(docker["image_status"], "present")
+        self.assertEqual(docker["containers"], [])
+        self.assertTrue(docker["storage"]["available"])
+        self.assertIsNotNone(docker["storage"]["free_gib"])
+
+    def test_cpu_cfs_quota_recognized(self):
+        docker = self.inventory()
+        self.assert_essential_inventory(docker)
+        self.assertIs(docker["resources"]["cpu_cfs_quota"], True)
+        info_calls = [a[3] for a in self.docker_calls if a[:2] == ["docker", "info"]]
+        self.assertEqual(len(info_calls), 2)
+        self.assertIn("{{json .CPUCfsQuota}}", info_calls[1])
+        self.assertNotIn(".CpuCfsQuota", " ".join(info_calls))
+        self.assertNotIn(".CPUCfsQuota", info_calls[0])
+        self.assertEqual(set(docker["optional_fields_status"].values()), {"available"})
+        self.assertTrue(self.ready()["admitted"])
+
+    def test_unavailable_optional_field_preserves_essential_inventory(self):
+        self.unsupported.add(".CPUCfsQuota")
+        docker = self.inventory()
+        self.assert_essential_inventory(docker)
+        self.assertIsNone(docker["resources"]["cpu_cfs_quota"])
+        self.assertEqual(docker["optional_fields_status"]["cpu_cfs_quota"], "unavailable")
+        self.assertIs(docker["resources"]["memory_limit"], True)
+        self.assertEqual(docker["optional_fields_status"]["memory_limit"], "available")
+        readiness = self.ready()
+        self.assertTrue(readiness["admitted"])
+        self.assertIn("docker_optional_fields", readiness["warnings"])
+
+    def test_legitimate_false_and_zero_values(self):
+        self.fields.update({
+            ".CPUCfsQuota": False, ".MemoryLimit": False,
+            ".SwapLimit": False, ".PidsLimit": False,
+            ".NCPU": 0, ".MemTotal": 0,
+        })
+        self.unsupported.add(".DefaultRuntime")
+        docker = self.inventory()
+        for key in ("cpu_cfs_quota", "memory_limit", "swap_limit", "pids_limit"):
+            self.assertIs(docker["resources"][key], False)
+            self.assertEqual(docker["optional_fields_status"][key], "available")
+        for key in ("cpus", "memory_bytes"):
+            self.assertEqual(docker["resources"][key], 0)
+            self.assertIsNotNone(docker["resources"][key])
+            self.assertEqual(docker["optional_fields_status"][key], "available")
+
+    def test_null_optional_fields_remain_null(self):
+        self.fields[".SwapLimit"] = None
+        self.fields[".CgroupVersion"] = None
+        docker = self.inventory()
+        self.assert_essential_inventory(docker)
+        self.assertIsNone(docker["resources"]["swap_limit"])
+        self.assertIsNone(docker["cgroup_version"])
+        self.assertEqual(docker["optional_fields_status"]["swap_limit"], "unavailable")
+        self.assertEqual(docker["optional_fields_status"]["cgroup_version"], "unavailable")
+
+        self.unsupported.update({
+            ".CgroupVersion", ".CgroupDriver", ".Driver", ".LoggingDriver",
+            ".NCPU", ".MemTotal", ".DefaultRuntime", ".MemoryLimit",
+            ".SwapLimit", ".CPUCfsQuota", ".PidsLimit",
+        })
+        docker = self.inventory()
+        self.assert_essential_inventory(docker)
+        self.assertTrue(all(v is None for v in docker["resources"].values()))
+        self.assertEqual(set(docker["optional_fields_status"].values()), {"unavailable"})
+
+    def assert_daemon_blocked(self, error):
+        self.daemon_error = error
+        docker = self.inventory()
+        self.assertIs(docker["available"], False)
+        self.assertIsNone(docker["daemon_local"])
+        self.assertIsNone(docker["image_id"])
+        self.assertIn("docker_daemon_unavailable", docker["locality"]["reasons"])
+        readiness = self.ready()
+        self.assertFalse(readiness["admitted"])
+        self.assertIn("docker", readiness["blocking"])
+        self.assertIn("docker_locality", readiness["blocking"])
+        self.assertNotIn(error, json.dumps(docker))
+        self.assertEqual(len([a for a in self.docker_calls if a[:2] == ["docker", "info"]]), 1)
+
+    def test_daemon_communication_failure_blocks(self):
+        self.assert_daemon_blocked("Cannot connect to the Docker daemon")
+
+    def test_socket_permission_denied_blocks(self):
+        self.assert_daemon_blocked(
+            "permission denied while trying to connect to the Docker daemon socket")
+
+    def test_remote_daemon_blocks(self):
+        self.endpoint = "ssh://remote.invalid"
+        self.unsupported.add(".CPUCfsQuota")
+        docker = self.inventory()
+        self.assertEqual(docker["locality"]["status"], "remote")
+        self.assertIs(docker["daemon_local"], False)
+        self.assertIn("docker_locality", self.ready()["blocking"])
+        self.assertNotIn(self.endpoint, json.dumps(docker))
+
+    def test_unknown_locality_blocks(self):
+        for endpoint in (None, "npipe:////./pipe/docker_engine"):
+            with self.subTest(endpoint=endpoint):
+                self.endpoint = endpoint
+                docker = self.inventory()
+                self.assertEqual(docker["locality"]["status"], "unknown")
+                self.assertIsNone(docker["daemon_local"])
+                self.assertIn("docker_locality", self.ready()["blocking"])
+        self.endpoint = "unix:///var/run/docker.sock"
+        self.fields[".KernelVersion"] = None
+        docker = self.inventory()
+        self.assertIsNone(docker["daemon_local"])
+        self.assertIn("docker_locality", self.ready()["blocking"])
+
+    def test_missing_image_blocks(self):
+        self.image_present = False
+        self.unsupported.add(".CPUCfsQuota")
+        docker = self.inventory()
+        self.assertTrue(docker["available"])
+        self.assertEqual(docker["image_status"], "missing")
+        self.assertIsNone(docker["image_id"])
+        self.assertIn("docker_image", self.ready()["blocking"])
+
+    def test_historical_image_under_different_tag(self):
+        self.record_historical_image_tags()
+        self.freeze(IMAGE)
+        docker = self.inventory()
+        self.assertEqual(docker["image_tag"], "sas-agent:evaluation")
+        self.assertEqual(docker["image_id"], IMAGE)
+        comparison = audit.compare(self.host, audit.load_historical(self.host), self.current)
+        for campaign in audit.CAMPAIGNS:
+            eq = comparison["production_equivalence"][campaign]
+            self.assertEqual(eq["image_comparison"], "different_tags_same_image")
+        self.assertTrue(self.ready()["admitted"])
+
+        self.image_id = OTHER_IMAGE
+        self.inventory()
+        self.assertIn("frozen_integrity", self.ready()["blocking"])
+
+    def test_docker_queries_respect_command_allowlist(self):
+        for unsupported in (set(), {".CPUCfsQuota"}):
+            with self.subTest(unsupported=unsupported):
+                self.unsupported = unsupported
+                self.docker_calls.clear()
+                self.inventory()
+                docker_calls = [a for a in self.docker_calls if a[0] == "docker"]
+                self.assertTrue(docker_calls)
+                for args in docker_calls:
+                    self.assertTrue(audit.Host.allowed(args), args)
+                    if args != ["docker", "context", "show"]:
+                        self.assertIn("--format", args)
+                    text = " ".join(args)
+                    self.assertNotIn(".Config.Env", text)
+                    self.assertNotIn("{{json .}}", text)
+        for args in (
+            ["docker", "info"],
+            ["docker", "tag", IMAGE, "sas-agent:evaluation"],
+            ["docker", "pull", "sas-agent:evaluation"],
+        ):
+            with self.subTest(args=args):
+                self.assertFalse(audit.Host.allowed(args))
+                with self.assertRaises(ValueError):
+                    audit.Host.run(self.host, args)
+
 
 
 if __name__ == "__main__":
