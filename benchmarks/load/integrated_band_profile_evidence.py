@@ -18,8 +18,10 @@ from typing import Any, Iterable
 LOAD_DIR = Path(__file__).resolve().parent
 if str(LOAD_DIR) not in sys.path:
     sys.path.insert(0, str(LOAD_DIR))
+if str(LOAD_DIR.parents[1]) not in sys.path:
+    sys.path.insert(0, str(LOAD_DIR.parents[1]))
 
-from common import percentile, sha256_file  # noqa: E402
+from benchmarks.load.common import percentile, sha256_file  # noqa: E402
 
 
 def utc() -> str:

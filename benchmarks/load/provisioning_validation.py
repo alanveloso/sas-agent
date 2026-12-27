@@ -28,8 +28,8 @@ for p in (LOAD_DIR, ROOT):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-import container_concurrency_bench as ccb  # noqa: E402
-from common import (  # noqa: E402
+from benchmarks.load import container_concurrency_bench as ccb  # noqa: E402
+from benchmarks.load.common import (  # noqa: E402
     BATCH_MAX, build_mtls_context, capture_manifest, git_snapshot, image_digest,
     new_run_id, sha256_file, utc_now_iso, wait_thermal_gate,
 )

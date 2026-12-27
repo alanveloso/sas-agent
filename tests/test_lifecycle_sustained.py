@@ -13,7 +13,10 @@ LOAD_DIR = Path(__file__).resolve().parents[1] / "benchmarks" / "load"
 if str(LOAD_DIR) not in sys.path:
     sys.path.insert(0, str(LOAD_DIR))
 
-import lifecycle_decomp_bench as ldb  # noqa: E402
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from benchmarks.load import lifecycle_decomp_bench as ldb  # noqa: E402
 
 PROFILE = {"band_low_hz": 3_550_000_000, "band_high_hz": 3_700_000_000,
            "channel_width_hz": 10_000_000, "heartbeat_interval_sec": 60}

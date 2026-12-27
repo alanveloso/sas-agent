@@ -374,17 +374,8 @@ class HistoricalOutputProtectionTests(unittest.TestCase):
 class TLSObservationTerminologyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        load_dir = str(ROOT / "benchmarks/load")
-        cls.added = load_dir not in sys.path
-        if cls.added:
-            sys.path.insert(0, load_dir)
-        import persistent_mtls_revocation_bench
+        from benchmarks.load import persistent_mtls_revocation_bench
         cls.bench = persistent_mtls_revocation_bench
-
-    @classmethod
-    def tearDownClass(cls):
-        if cls.added:
-            sys.path.remove(str(ROOT / "benchmarks/load"))
 
     def record(self, scenario):
         steps = {

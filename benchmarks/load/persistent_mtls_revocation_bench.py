@@ -36,16 +36,16 @@ for _p in (LOAD_DIR, ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from cert_matrix_bench import _client_ctx  # noqa: E402
-from common import (  # noqa: E402
+from benchmarks.load.cert_matrix_bench import _client_ctx  # noqa: E402
+from benchmarks.load.common import (  # noqa: E402
     DockerRunSpec, build_mtls_context, capture_manifest, cert_sha256_fingerprint,
     docker_run, git_snapshot, image_digest, new_run_id, sha256_file, wait_http_200,
     wait_thermal_gate,
 )
-from provisioning_validation import (  # noqa: E402
+from benchmarks.load.provisioning_validation import (  # noqa: E402
     digest, freeze, inspect_image, read_json, save_json, write_csv,
 )
-from tls_mtls_overhead_bench import _observed_fields, _Trace  # noqa: E402
+from benchmarks.load.tls_mtls_overhead_bench import _observed_fields, _Trace  # noqa: E402
 
 CAMPAIGN = "persistent_mtls_revocation"
 LABEL = "sas-persistent-mtls-revocation"

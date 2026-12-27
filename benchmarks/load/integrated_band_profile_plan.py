@@ -22,7 +22,7 @@ for _p in (str(ROOT), str(LOAD_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from common import BATCH_MAX, DEFAULT_SEED, sha256_file  # noqa: E402
+from benchmarks.load.common import BATCH_MAX, DEFAULT_SEED, sha256_file  # noqa: E402
 from domain.band_profile import profile_from_mapping  # noqa: E402
 
 AGENTS = ("A", "B", "C")

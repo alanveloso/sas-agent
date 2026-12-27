@@ -18,8 +18,8 @@ for path in (ROOT, ROOT / "benchmarks/load"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-import container_concurrency_bench as ccb  # noqa: E402
-import provisioning_validation as pv  # noqa: E402
+from benchmarks.load import container_concurrency_bench as ccb  # noqa: E402
+from benchmarks.load import provisioning_validation as pv  # noqa: E402
 from analysis import provisioning_validation as analysis  # noqa: E402
 
 

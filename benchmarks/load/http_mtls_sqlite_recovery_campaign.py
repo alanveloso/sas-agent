@@ -24,6 +24,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -31,14 +32,18 @@ from pathlib import Path
 
 import httpx
 
-from common import (
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from benchmarks.load.common import (  # noqa: E402
     build_mtls_context,
     cert_sha256_fingerprint,
     image_digest,
     wait_http_200,
 )
 
-ROOT = Path(__file__).resolve().parents[2]
+
 def _load_historical_evidence():
     import types
     path = ROOT / "scripts/lib/historical_evidence.py"

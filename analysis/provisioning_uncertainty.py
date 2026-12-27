@@ -17,11 +17,14 @@ if __name__ == "__main__" and not __package__:
     # Keep analysis/statistics.py and the two provisioning_validation modules distinct.
     sys.path[:1] = [str(ROOT), str(ROOT / "benchmarks/load")]
 
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from analysis import provisioning_selection as selection  # noqa: E402
 from analysis import provisioning_validation as validation  # noqa: E402
 from analysis import statistics as stats  # noqa: E402
-import provisioning_validation as pv  # noqa: E402
-from common import git_snapshot, sha256_file  # noqa: E402
+from benchmarks.load import provisioning_validation as pv  # noqa: E402
+from benchmarks.load.common import git_snapshot, sha256_file  # noqa: E402
 
 Row = dict[str, Any]
 PHASE = "independent_validation"

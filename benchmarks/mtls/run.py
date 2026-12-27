@@ -29,7 +29,9 @@ def main() -> int:
     rc = 0
     if not args.smoke:
         sys.path.insert(0, str(LOAD))
-        from common import wait_thermal_gate  # noqa: E402
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from benchmarks.load.common import wait_thermal_gate  # noqa: E402
 
         wait_thermal_gate(
             out_path=out / "thermal_gate_mtls_campaign.json",
