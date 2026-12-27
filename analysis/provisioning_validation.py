@@ -9,14 +9,17 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__" and sys.path and sys.path[0] == str(ROOT / "analysis"):
+    # Direct execution must not shadow the standard library statistics module.
+    sys.path.pop(0)
 for p in (ROOT, ROOT / "benchmarks/load"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
 from analysis.provisioning_selection import CONSTRAINTS, evaluate, load_rows  # noqa: E402
-import container_concurrency_bench as ccb  # noqa: E402
-from common import sha256_file  # noqa: E402
-from provisioning_validation import (  # noqa: E402
+from benchmarks.load import container_concurrency_bench as ccb  # noqa: E402
+from benchmarks.load.common import sha256_file  # noqa: E402
+from benchmarks.load.provisioning_validation import (  # noqa: E402
     CALIBRATION, LIMITS, MEMORY_LIMITATION, PERSISTENCE_LIMITATION,
     check_accounting, confirmed_image, digest, evaluate_run, image_mismatch,
     load_attempts, number, read_json, save_json, truth, verify_evidence, write_csv,

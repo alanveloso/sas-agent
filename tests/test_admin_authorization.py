@@ -150,7 +150,9 @@ class DockerRunAdminEnvTests(unittest.TestCase):
         load = str(ROOT / "benchmarks" / "load")
         if load not in sys.path:
             sys.path.insert(0, load)
-        import common
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from benchmarks.load import common
 
         self.common = common
         self.tmp = Path(tempfile.mkdtemp(prefix="sas_admin_certs_"))

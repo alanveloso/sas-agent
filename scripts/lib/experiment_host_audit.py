@@ -161,6 +161,15 @@ def integer(value: Any) -> int | None:
     return int(n) if n is not None else None
 
 
+def historical_field(entry: Any, field: str, key: str = "value") -> Any:
+    """Read a historical field whose name is a literal key containing dots."""
+    fields = get(entry, "fields")
+    if not isinstance(fields, dict):
+        return None
+    record = fields.get(field)
+    return record.get(key) if isinstance(record, dict) else None
+
+
 def missing(value: Any) -> bool:
     return value is None or value == "" or value == "unknown" or value == []
 
@@ -461,7 +470,7 @@ def load_historical(host: Host) -> dict[str, Any]:
         ):
             add(field, get(snapshot, key), sp, key)
 
-        dist = get(fields, "os.distribution.value")
+        dist = historical_field(entry, "os.distribution")
         if isinstance(dist, str):
             m = re.search(r"\b(\d+(?:\.\d+)+)\b", dist)
             if m:
@@ -1670,7 +1679,7 @@ def compare(host: Host, baseline: dict[str, Any], current: dict[str, Any]) -> di
             rows.append(comparison_row(campaign, f"files.{rel}", ref["value"], ref["source"], value))
 
         tree = entry.get("production_tree")
-        commit = get(entry, "fields.git.commit.value")
+        commit = historical_field(entry, "git.commit")
         changed = None
         if isinstance(tree, dict) and git.get("production_sha256") is not None:
             now = set(git["production_sha256"])
@@ -1683,10 +1692,10 @@ def compare(host: Host, baseline: dict[str, Any], current: dict[str, Any]) -> di
         rows.append(comparison_row(
             campaign, "production.source_tree",
             "recorded" if isinstance(tree, dict) else None,
-            f"git:{commit}" if isinstance(tree, dict) else None,
+            f"git:{commit}" if isinstance(tree, dict) and not missing(commit) else None,
             None if changed is None else ("recorded" if not changed else {"changed_files": changed}),
         ))
-        historical_image = get(entry, "fields.docker.image_id.value")
+        historical_image = historical_field(entry, "docker.image_id")
         current_image = get(current, "docker.image_id")
         same_image = (historical_image == current_image
                       if historical_image and current_image else None)

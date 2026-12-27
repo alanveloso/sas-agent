@@ -38,7 +38,7 @@ for p in (str(ROOT), str(LOAD_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from common import (  # noqa: E402
+from benchmarks.load.common import (  # noqa: E402
     DEFAULT_SEED,
     capture_manifest,
     new_run_id,

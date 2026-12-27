@@ -38,10 +38,12 @@ BENCH_DIR = LOAD_DIR.parent
 ROOT = BENCH_DIR.parent
 if str(LOAD_DIR) not in sys.path:
     sys.path.insert(0, str(LOAD_DIR))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-import container_concurrency_bench as ccb  # noqa: E402
-import lifecycle_decomp_bench as ldb  # noqa: E402
-from common import (  # noqa: E402
+from benchmarks.load import container_concurrency_bench as ccb  # noqa: E402
+from benchmarks.load import lifecycle_decomp_bench as ldb  # noqa: E402
+from benchmarks.load.common import (  # noqa: E402
     DEFAULT_SEED,
     DockerRunSpec,
     build_mtls_context,

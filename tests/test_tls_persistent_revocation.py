@@ -212,7 +212,7 @@ class PerRequestPeerAuthorizationTests(unittest.TestCase):
 
 class BenchObservedFieldsTests(unittest.TestCase):
     def setUp(self):
-        import tls_mtls_overhead_bench as bench
+        from benchmarks.load import tls_mtls_overhead_bench as bench
         self.bench = bench
 
     def _resp(self, cipher="AES128-GCM-SHA256", resumed=False):

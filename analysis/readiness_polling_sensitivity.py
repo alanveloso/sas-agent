@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__" and not __package__:
     sys.path[:1] = [str(ROOT), str(ROOT / "benchmarks/load")]
 
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from analysis import provisioning_uncertainty as u  # noqa: E402
 from benchmarks.load import readiness_polling_sensitivity as bench  # noqa: E402
 

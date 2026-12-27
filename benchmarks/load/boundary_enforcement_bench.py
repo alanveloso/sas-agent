@@ -24,7 +24,7 @@ for p in (str(ROOT), str(LOAD_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from common import capture_manifest, write_manifest  # noqa: E402
+from benchmarks.load.common import capture_manifest, write_manifest  # noqa: E402
 
 SUCCESS = 0
 INVALID_PARAM = 103

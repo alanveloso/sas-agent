@@ -6,6 +6,7 @@ import argparse
 import ast
 import builtins
 import copy
+import csv
 import hashlib
 import importlib.util
 import inspect
@@ -1350,24 +1351,53 @@ class HostAuditTests(unittest.TestCase):
 
     def test_74_distinct_historical_datasets_and_thermal_records(self):
         datasets = (
-            ("historical_baseline_20261112", "full_integral", COMMIT, 61.0),
-            ("historical_baseline_20261113", "complementary", OTHER_COMMIT, 62.0),
+            ("historical_baseline_20261112", "full_integral", COMMIT, {
+                "timestamp_utc": "2026-11-12T10:00:00Z",
+                "passed": True, "sensor": "k10temp:Tctl",
+                "max_tctl_c_threshold": 65.0,
+                "max_load1_threshold": 1.0, "max_cpu_pct_threshold": 10.0,
+            }, 51.5),
+            ("historical_baseline_20261113", "complementary", OTHER_COMMIT, {
+                "timestamp_utc": "2026-11-13T11:00:00Z",
+                "passed": False, "sensor": "synthetic:fallback",
+                "max_tctl_c_threshold": 63.0,
+                "max_load1_threshold": 0.8, "max_cpu_pct_threshold": 8.0,
+            }, 67.5),
         )
-        for _, directory, _, temperature in datasets:
+        for _, directory, commit, expected, observed in datasets:
             self.write(self.repo / audit.HISTORICAL / "meta/host_telemetry" / directory
-                       / "thermal_gate_test.json", {"tctl_c": temperature, "max_tctl_c": temperature})
+                       / "thermal_gate_test.json", {
+                           "label": "thermal_gate",
+                           **expected,
+                           "timed_out": not expected["passed"],
+                           "wait_sec": 0.0,
+                           "final": {"temperature_tctl_c": observed},
+                           "n_samples": 1,
+                           "git": {"commit": commit},
+                       })
         history = self.repo / audit.HISTORICAL
         before = {str(p.relative_to(history)): p.read_bytes()
                   for p in history.rglob("*") if p.is_file()}
         baseline = audit.load_historical(self.host)
         self.assertEqual(set(baseline["campaigns"]), {d[0] for d in datasets})
-        for campaign, directory, commit, temperature in datasets:
-            entry = baseline["campaigns"][campaign]
-            self.assertEqual(entry["fields"]["git.commit"]["value"], commit)
-            self.assertEqual(len(entry["thermal_records"]), 1)
-            thermal = entry["thermal_records"][0]
-            self.assertIn(f"/host_telemetry/{directory}/", thermal["source"])
-            self.assertEqual(thermal["max_tctl_c"], temperature)
+        for campaign, directory, commit, expected, observed in datasets:
+            with self.subTest(campaign=campaign):
+                entry = baseline["campaigns"][campaign]
+                self.assertEqual(entry["fields"]["git.commit"]["value"], commit)
+                self.assertEqual(len(entry["thermal_records"]), 1)
+                thermal = entry["thermal_records"][0]
+                source = (f"{audit.HISTORICAL}/meta/host_telemetry/{directory}"
+                          "/thermal_gate_test.json")
+                self.assertEqual(thermal, {"source": source, **expected})
+                original = json.loads((self.repo / thermal["source"]).read_text())
+                self.assertEqual(original["final"]["temperature_tctl_c"], observed)
+                self.assertEqual(original["git"]["commit"], commit)
+                self.assertNotEqual(thermal["max_tctl_c_threshold"], observed)
+                self.assertNotIn("max_tctl_c", thermal)
+                self.assertEqual(thermal["sensor"], expected["sensor"])
+                self.assertIs(thermal["passed"], expected["passed"])
+                self.assertEqual(thermal["passed"],
+                                 observed <= thermal["max_tctl_c_threshold"])
         after = {str(p.relative_to(history)): p.read_bytes()
                  for p in history.rglob("*") if p.is_file()}
         self.assertEqual(before, after)
@@ -1380,6 +1410,109 @@ class HostAuditTests(unittest.TestCase):
             COMMIT)
         self.assertIsNone(
             baseline["campaigns"]["historical_baseline_20261113"]["fields"]["git.commit"]["value"])
+
+    def test_historical_comparison_preserves_campaign_provenance(self):
+        self.record_historical_image_tags()
+        baseline = audit.load_historical(self.host)
+        first, second = audit.CAMPAIGNS
+        self.write(self.repo / "main.py", "synthetic production\n")
+        blob = audit.git_blob_hash(self.repo / "main.py", 40)
+        baseline["campaigns"][first]["production_tree"] = {"main.py": blob}
+        baseline["campaigns"][second]["production_tree"] = {"main.py": "0" * 40}
+        self.current["git"]["production_sha256"] = {"main.py": "synthetic"}
+        baseline["campaigns"][second]["fields"]["docker.image_id"] = {
+            "value": OTHER_IMAGE,
+            "source": "synthetic-second-campaign#image_id",
+            "observations": [{"value": OTHER_IMAGE,
+                              "source": "synthetic-second-campaign#image_id"}],
+        }
+        baseline["campaigns"][second]["configuration"]["image_tag"] = {
+            "value": "sas-agent:evaluation", "source": "synthetic-second-campaign#image_tag"}
+
+        result = audit.compare(self.host, baseline, self.current)
+        rows = {(r["campaign"], r["field"]): r for r in result["rows"]}
+        for campaign, commit in ((first, COMMIT), (second, OTHER_COMMIT)):
+            with self.subTest(campaign=campaign):
+                fields = baseline["campaigns"][campaign]["fields"]
+                eq = result["production_equivalence"][campaign]
+                self.assertEqual(eq["historical_commit"], commit)
+                self.assertEqual(eq["historical_image_id"], fields["docker.image_id"]["value"])
+                self.assertEqual(eq["current_image_id"], IMAGE)
+                self.assertEqual(rows[campaign, "production.source_tree"]["historical_source"],
+                                 f"git:{commit}")
+                for field in ("git.commit", "docker.image_id", "os.version"):
+                    self.assertEqual(rows[campaign, field]["historical"], fields[field]["value"])
+                    self.assertEqual(rows[campaign, field]["historical_source"],
+                                     fields[field]["source"])
+                self.assertEqual(fields["os.version"]["value"], "24.04.5")
+                self.assertEqual(fields["os.version"]["source"],
+                                 fields["os.distribution"]["source"])
+
+        a = result["production_equivalence"][first]
+        b = result["production_equivalence"][second]
+        self.assertEqual(a["image_comparison"], "different_tags_same_image")
+        self.assertEqual(a["historical_image_tag"], "sas-agent:historical")
+        self.assertTrue(a["production_source_equivalent"])
+        self.assertEqual(a["changed_production_files"], [])
+        self.assertEqual(b["image_comparison"], "different_image_ids")
+        self.assertTrue(b["image_tag_equivalent"])
+        self.assertFalse(b["production_source_equivalent"])
+        self.assertEqual(b["changed_production_files"], ["main.py"])
+
+        directory = audit.write_artifacts(self.host, self.out, "host_audit", {
+            "snapshot": self.current, "baseline": baseline, "comparison": result,
+            "readiness": {
+                "comparability": {"production_equivalence": result["production_equivalence"]},
+                "stability": {"samples": []}, "recommendations": [],
+            },
+        })
+        saved = json.loads((directory / "historical_baseline.json").read_text())
+        readiness = json.loads((directory / "readiness.json").read_text())
+        self.assertEqual(readiness["comparability"]["production_equivalence"],
+                         result["production_equivalence"])
+        with (directory / "environment_comparison.csv").open(newline="", encoding="utf-8") as fh:
+            csv_rows = {(r["campaign"], r["field"]): r for r in csv.DictReader(fh)}
+        for campaign in audit.CAMPAIGNS:
+            eq = readiness["comparability"]["production_equivalence"][campaign]
+            for field, key in (("git.commit", "historical_commit"),
+                               ("docker.image_id", "historical_image_id")):
+                recorded = saved["campaigns"][campaign]["fields"][field]
+                self.assertEqual(csv_rows[campaign, field]["historical"], eq[key])
+                self.assertEqual(csv_rows[campaign, field]["historical"], recorded["value"])
+                self.assertEqual(csv_rows[campaign, field]["historical_source"], recorded["source"])
+            self.assertEqual(csv_rows[campaign, "production.source_tree"]["historical_source"],
+                             f"git:{eq['historical_commit']}")
+
+    def test_missing_historical_comparison_values_remain_null(self):
+        first, second = audit.CAMPAIGNS
+        for case in ("null", "absent", "no_fields"):
+            with self.subTest(case=case):
+                baseline = audit.load_historical(self.host)
+                entry = baseline["campaigns"][second]
+                if case == "null":
+                    for field in ("git.commit", "docker.image_id"):
+                        entry["fields"][field] = {"value": None, "source": None, "observations": []}
+                elif case == "absent":
+                    for field in ("git.commit", "docker.image_id"):
+                        entry["fields"].pop(field)
+                else:
+                    entry["fields"] = {}
+                entry["configuration"].pop("image_tag", None)
+                entry["production_tree"] = {}
+                result = audit.compare(self.host, baseline, self.current)
+                eq = result["production_equivalence"][second]
+                for key in ("historical_commit", "historical_image_id", "historical_image_tag",
+                            "image_id_equivalent", "image_tag_equivalent"):
+                    self.assertIsNone(eq[key], key)
+                self.assertEqual(eq["image_comparison"], "unavailable")
+                self.assertEqual(eq["image_content_assessment"], "unavailable")
+                source = next(r for r in result["rows"] if r["campaign"] == second
+                              and r["field"] == "production.source_tree")
+                self.assertIsNone(source["historical_source"])
+                self.assertEqual(result["production_equivalence"][first]["historical_commit"],
+                                 COMMIT)
+                self.assertEqual(result["production_equivalence"][first]["historical_image_id"],
+                                 IMAGE)
 
     def test_75_only_exact_known_local_archives_are_recognized(self):
         known = [
@@ -1468,37 +1601,73 @@ class DockerInventoryCompatibilityTests(unittest.TestCase):
 
         if args == ["docker", "context", "show"]:
             return done("default\n")
-        if args[:3] == ["docker", "context", "inspect"]:
+        if args == ["docker", "context", "inspect", "--format",
+                    "{{.Endpoints.docker.Host}}", "default"]:
             return done(self.endpoint + "\n") if self.endpoint else done(code=1)
-        if args[:2] == ["docker", "version"]:
+        if args == ["docker", "version", "--format",
+                    '{"client":{{if .Client}}{{json .Client.Version}}{{else}}null{{end}},'
+                    '"server":{{if .Server}}{{json .Server.Version}}{{else}}null{{end}}}']:
             server = None if self.daemon_error else "29.10.2"
             return done(json.dumps({"client": "29.10.2", "server": server}))
-        if args[:2] == ["findmnt"]:
+        if args and args[0] == "findmnt":
+            self.assertEqual(args, ["findmnt", "--noheadings", "--output", "FSTYPE",
+                                    "--target", str(self.host.p("/synthetic/docker"))])
             return done("ext4\n")
-        if self.daemon_error:
-            return done(stderr=self.daemon_error, code=1)
-        if args[:2] == ["docker", "info"]:
+
+        docker_info = len(args) == 4 and args[:3] == ["docker", "info", "--format"]
+        image_inspect = (len(args) == 6
+                         and args[:4] == ["docker", "image", "inspect", "--format"]
+                         and args[5] == "sas-agent:evaluation")
+        docker_ps = args in (
+            ["docker", "ps", "--format", "{{.ID}}"],
+            ["docker", "ps", "--format", audit.template({
+                "name": ".Names", "image": ".Image", "ports": ".Ports", "state": ".State"})],
+        )
+        if not (docker_info or image_inspect or docker_ps):
+            raise AssertionError(f"unexpected command: {args}")
+        if image_inspect:
+            image_fields = {
+                "id": ".Id", "digests": ".RepoDigests", "architecture": ".Architecture",
+                "os": ".Os", "size": ".Size", "created": ".Created",
+            }
+            self.assertIn(args[4], (
+                audit.template(image_fields),
+                audit.template(dict(image_fields, revision=(
+                    '(index .Config.Labels "org.opencontainers.image.revision")'))),
+            ))
+        if docker_info:
             requested = re.findall(r'"([^"]+)":\{\{json (\.[A-Za-z]+)\}\}', args[3])
             self.assertTrue(requested)
+            self.assertEqual(args[3], audit.template(dict(requested)))
+        if self.daemon_error:
+            return done(stderr=self.daemon_error, code=1)
+        if docker_info:
             data = {}
             for key, field in requested:
                 if field not in self.fields or field in self.unsupported:
                     return done(stderr=f"can't evaluate field {field}", code=1)
                 data[key] = self.fields[field]
             return done(json.dumps(data))
-        if args[:3] == ["docker", "image", "inspect"]:
+        if image_inspect:
             if not self.image_present:
                 return done(stderr="No such image", code=1)
             return done(json.dumps({"id": self.image_id, "digests": []}))
-        if args[:2] == ["docker", "ps"]:
+        if docker_ps:
             return done("")
         raise AssertionError(f"unexpected command: {args}")
+
+    def fake_disk_usage(self, path):
+        self.assertEqual(Path(path), self.host.p("/synthetic/docker"))
+        return SimpleNamespace(total=200 * (1 << 30), used=100 * (1 << 30), free=100 * (1 << 30))
 
     def inventory(self):
         self.host.run = MethodType(audit.Host.run, self.host)
         fake_stat = SimpleNamespace(S_ISSOCK=lambda mode: True, S_ISREG=stat.S_ISREG)
         with mock.patch.dict(os.environ, {"DOCKER_HOST": "", "DOCKER_CONTEXT": ""}), \
                 mock.patch.object(audit.subprocess, "run", side_effect=self.fake_docker), \
+                mock.patch.object(audit.subprocess, "Popen",
+                                  side_effect=AssertionError("real subprocess forbidden")), \
+                mock.patch.object(audit.shutil, "disk_usage", side_effect=self.fake_disk_usage), \
                 mock.patch.object(audit, "stat", fake_stat), \
                 mock.patch.object(audit.platform, "release", return_value="6.17.0-test"), \
                 mock.patch.object(audit.platform, "machine", return_value="x86_64"), \
@@ -1671,6 +1840,34 @@ class DockerInventoryCompatibilityTests(unittest.TestCase):
                 self.assertFalse(audit.Host.allowed(args))
                 with self.assertRaises(ValueError):
                     audit.Host.run(self.host, args)
+
+    def test_synthetic_docker_mock_rejects_unexpected_commands(self):
+        docker = self.inventory()
+        target = str(self.host.p("/synthetic/docker"))
+        self.assertIn(["findmnt", "--noheadings", "--output", "FSTYPE", "--target", target],
+                      self.docker_calls)
+        self.assertEqual(docker["storage"]["type"], "ext4")
+        self.assertEqual(docker["storage"]["free_gib"], 100.0)
+        unexpected = [
+            ["findmnt"],
+            ["findmnt", "--output", "FSTYPE", "--target", target],
+            ["findmnt", "--noheadings", "--output", "SOURCE", "--target", target],
+            ["findmnt", "--noheadings", "--output", "FSTYPE", "--target", "/"],
+            ["findmnt", "--noheadings", "--output", "FSTYPE", "--target", target, "--extra"],
+            ["docker", "context", "inspect", "--format", "{{json .}}", "default"],
+            ["docker", "version", "--format", "{{json .}}"],
+            ["docker", "info", "--format", "{{json .}}"],
+            ["docker", "image", "inspect", "--format", "{{json .}}", "sas-agent:evaluation"],
+            ["docker", "ps", "--format", "{{json .}}"],
+            ["docker", "run", "sas-agent:evaluation"],
+            ["uname", "-a"],
+        ]
+        for daemon_error in (None, "Cannot connect to the Docker daemon"):
+            self.daemon_error = daemon_error
+            for args in unexpected:
+                with self.subTest(args=args, daemon_error=daemon_error):
+                    with self.assertRaises(AssertionError):
+                        self.fake_docker(args)
 
 
 

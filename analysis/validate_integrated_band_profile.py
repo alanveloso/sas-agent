@@ -14,13 +14,16 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__" and sys.path and sys.path[0] == str(ROOT / "analysis"):
+    # Direct execution must not shadow the standard library statistics module.
+    sys.path.pop(0)
 for p in (ROOT, ROOT / "benchmarks" / "load"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from common import sha256_file  # noqa: E402
-from integrated_band_profile_evidence import read_jsonl  # noqa: E402
-from integrated_band_profile_plan import PHASES, canonical_hash, schedule_key  # noqa: E402
+from benchmarks.load.common import sha256_file  # noqa: E402
+from benchmarks.load.integrated_band_profile_evidence import read_jsonl  # noqa: E402
+from benchmarks.load.integrated_band_profile_plan import PHASES, canonical_hash, schedule_key  # noqa: E402
 
 
 def validate(path: Path) -> dict[str, Any]:

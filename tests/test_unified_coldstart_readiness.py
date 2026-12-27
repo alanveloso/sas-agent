@@ -14,8 +14,11 @@ LOAD_DIR = Path(__file__).resolve().parents[1] / "benchmarks" / "load"
 if str(LOAD_DIR) not in sys.path:
     sys.path.insert(0, str(LOAD_DIR))
 
-import common  # noqa: E402
-import unified_coldstart as uc  # noqa: E402
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from benchmarks.load import common  # noqa: E402
+from benchmarks.load import unified_coldstart as uc  # noqa: E402
 
 
 def _mock_client_factory(handler):

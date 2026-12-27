@@ -18,9 +18,9 @@ for p in (str(ROOT), str(LOAD)):
 
 from analysis import statistics as st  # noqa: E402
 from analysis import uncertainty_report as ur  # noqa: E402
-import container_concurrency_bench as ccb  # noqa: E402
-import lifecycle_decomp_bench as ldb  # noqa: E402
-import unified_coldstart as ucs  # noqa: E402
+from benchmarks.load import container_concurrency_bench as ccb  # noqa: E402
+from benchmarks.load import lifecycle_decomp_bench as ldb  # noqa: E402
+from benchmarks.load import unified_coldstart as ucs  # noqa: E402
 
 
 class MeanCiTests(unittest.TestCase):

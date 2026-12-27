@@ -45,8 +45,10 @@ ROOT = BENCH_DIR.parent
 DATA = BENCH_DIR / "data"
 if str(LOAD_DIR) not in sys.path:
     sys.path.insert(0, str(LOAD_DIR))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from common import (  # noqa: E402
+from benchmarks.load.common import (  # noqa: E402
     DEFAULT_SEED,
     DockerRunSpec,
     build_mtls_context,

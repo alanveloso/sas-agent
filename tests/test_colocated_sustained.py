@@ -16,8 +16,11 @@ for p in (LOAD_DIR, TESTS_DIR):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-import colocated_sustained_bench as csb  # noqa: E402
-import lifecycle_decomp_bench as ldb  # noqa: E402
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from benchmarks.load import colocated_sustained_bench as csb  # noqa: E402
+from benchmarks.load import lifecycle_decomp_bench as ldb  # noqa: E402
 from test_lifecycle_sustained import FakeSas  # noqa: E402
 
 

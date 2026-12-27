@@ -65,8 +65,10 @@ PROFILES = BENCH_DIR / "profiles"
 DATA = BENCH_DIR / "data"
 if str(LOAD_DIR) not in sys.path:
     sys.path.insert(0, str(LOAD_DIR))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from common import (  # noqa: E402
+from benchmarks.load.common import (  # noqa: E402
     DEFAULT_SEED,
     ECDSA_CIPHERS,
     POLL_INTERVAL_SEC,
@@ -531,7 +533,7 @@ def main() -> int:
             order = list(profiles)
             random.Random(args.seed + repeat).shuffle(order)
             print(f"=== coldstart block {repeat}/{args.n} ===", flush=True)
-            from common import host_load_snapshot
+            from benchmarks.load.common import host_load_snapshot
 
             temp = host_load_snapshot().get("temperature_tctl_c")
             if temp is None:

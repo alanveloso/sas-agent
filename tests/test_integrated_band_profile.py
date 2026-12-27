@@ -20,17 +20,17 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 LOAD_DIR = ROOT / "benchmarks" / "load"
-for _path in (ROOT, LOAD_DIR, ROOT / "analysis"):
+for _path in (ROOT, LOAD_DIR):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
 import httpx  # noqa: E402
 
-import common  # noqa: E402
-import integrated_band_profile_bench as bench  # noqa: E402
-import integrated_band_profile_evidence as evidence  # noqa: E402
-import integrated_band_profile_plan as plan  # noqa: E402
-import validate_integrated_band_profile as validator  # noqa: E402
+from benchmarks.load import common  # noqa: E402
+from benchmarks.load import integrated_band_profile_bench as bench  # noqa: E402
+from benchmarks.load import integrated_band_profile_evidence as evidence  # noqa: E402
+from benchmarks.load import integrated_band_profile_plan as plan  # noqa: E402
+from analysis import validate_integrated_band_profile as validator  # noqa: E402
 
 
 def response(operation: str, items: list[dict], codes: list[int] | None = None,
@@ -1267,6 +1267,8 @@ class RegistrationGenerationTests(HarnessTestCase):
         counter = [0]
 
         def read_db(inst):
+            self.assertIs(inst, new)
+            self.assertEqual(inst.resource.generation, 1)
             order.append(("db", len(db["registrations"])))
             return copy.deepcopy(db)
 
@@ -1325,11 +1327,25 @@ class RegistrationGenerationTests(HarnessTestCase):
         }
 
         def command(args, **kwargs):
+            self.assertEqual(args, [
+                "container", "exec", new.resource.container,
+                "sha256sum", "/config/band_profile.json",
+            ])
             return subprocess.CompletedProcess(
                 [], 0, common.sha256_file(Path(new.resource.profile_path)) + "\n", ""
             )
 
+        def start_heartbeats(inst):
+            self.assertIs(inst, new)
+            self.assertIs(inst.client, client)
+            self.assertIn("recovery_snapshot", inst.timing)
+            order.append(("start_heartbeats", inst.resource.generation))
+
         with ExitStack() as stack:
+            for target, name in ((subprocess, "run"), (subprocess, "Popen")):
+                stack.enter_context(patch.object(
+                    target, name,
+                    side_effect=AssertionError("real subprocess forbidden in synthetic scenario")))
             stack.enter_context(patch.object(run.docker, "create_volume"))
             stack.enter_context(patch.object(run, "docker_start", return_value="new-container"))
             stack.enter_context(patch.object(bench, "wait_http_200", return_value=(True, 1, None)))
@@ -1339,10 +1355,26 @@ class RegistrationGenerationTests(HarnessTestCase):
             stack.enter_context(patch.object(bench, "container_configuration",
                                              return_value=configuration))
             stack.enter_context(patch.object(run, "read_db", side_effect=read_db))
-            stack.enter_context(patch.object(run, "start_heartbeats"))
+            heartbeats = stack.enter_context(
+                patch.object(run, "start_heartbeats", side_effect=start_heartbeats))
             run.provision(new)
-        run.verify_previous_state_absent(old, new)
-        checks = {c["check"]: c for c in run.rec.snapshot("checks")}
+            heartbeats.assert_called_once_with(new)
+            self.assertIs(new.client, client)
+            self.assertEqual(new.baseline_container, configuration)
+            self.assertIn("recovery_snapshot", new.timing)
+            order.append(("verify_previous_state", new.resource.generation))
+            run.verify_previous_state_absent(old, new)
+            checks = {c["check"]: c for c in run.rec.snapshot("checks")}
+
+            operations = [entry[0] for entry in order]
+            positions = [operations.index(name) for name in (
+                "db", "registration", "grant", "heartbeat",
+                "start_heartbeats", "verify_previous_state")]
+            self.assertEqual(positions, sorted(set(positions)))
+            verification = operations.index("verify_previous_state")
+            self.assertEqual(operations[verification + 1:],
+                             ["db", "spectrumInquiry", "heartbeat"])
+            self.assertEqual(order[verification + 1], ("db", len(db["registrations"])))
         return run, old, new, db, order, checks
 
     def test_same_cbsd_id_in_independent_generations(self) -> None:

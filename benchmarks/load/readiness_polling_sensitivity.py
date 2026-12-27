@@ -25,11 +25,11 @@ for directory in (ROOT, LOAD):
     if str(directory) not in sys.path:
         sys.path.insert(0, str(directory))
 
-import common as c  # noqa: E402
-import provisioning_validation as pv  # noqa: E402
-import unified_coldstart as cold  # noqa: E402
+from benchmarks.load import common as c  # noqa: E402
+from benchmarks.load import provisioning_validation as pv  # noqa: E402
+from benchmarks.load import unified_coldstart as cold  # noqa: E402
 from analysis import statistics as stats  # noqa: E402
-from lifecycle_decomp_bench import _registration_item  # noqa: E402
+from benchmarks.load.lifecycle_decomp_bench import _registration_item  # noqa: E402
 
 Row = dict[str, Any]
 CAMPAIGN = "readiness_polling_sensitivity"

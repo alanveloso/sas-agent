@@ -10,6 +10,7 @@ import signal
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -529,18 +530,55 @@ class CampaignTests(unittest.TestCase):
 
         def add_run(path, item, run_id, status, order):
             directory = path / "runs" / run_id
+
+            def at(offset):
+                elapsed = float(order * 10 + offset)
+                moment = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=elapsed)
+                return {"timestamp_utc": moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                        "monotonic_s": elapsed}
+
             start = dict(item, run_id=run_id, image_id=IMAGE, commit=COMMIT,
                          plan_sha256=plan["plan_sha256"], attempt=path.name,
-                         start={"monotonic_s": order})
+                         start=at(0))
             self.write(directory / "started.json", start)
-            row = dict(start, directory=str(directory), status=status, duration_s=5,
+            selected = list(PHASES) if status == "completed" else list(PHASES[:2])
+            phases, events = [], []
+
+            def event(name, phase, moment, **data):
+                events.append(dict(
+                    experiment_id=band.EXPERIMENT, run_id=run_id, repeat=item["repeat"],
+                    order_in_block=item["order_in_block"], condition=item["condition"],
+                    seed=item["seed"], warmup=0, sequence=len(events) + 1,
+                    **moment, phase=phase, event=name, phase_name=phase, **data))
+
+            for index, name in enumerate(selected):
+                begin = at(5 * index / len(selected))
+                end = at(5 * (index + 1) / len(selected))
+                failed = status != "completed" and index == len(selected) - 1
+                record = dict(phase=name, start=begin,
+                              status="incomplete" if failed else "completed", end=end,
+                              duration_s=end["monotonic_s"] - begin["monotonic_s"])
+                phases.append(record)
+                event("phase_start", name, begin)
+                event("phase_end", name, end, status=record["status"],
+                      duration_s=record["duration_s"])
+            completed = [p["phase"] for p in phases if p["status"] == "completed"]
+            row = dict(start, experiment_id=band.EXPERIMENT, directory=str(directory),
+                       status=status, end=at(5), duration_s=5,
                        failure_class=("interrupted" if status == "incomplete" else
                                       "measured_system" if status == "system_failed" else None),
+                       error=None if status == "completed" else f"synthetic {status}",
                        observed_system_failure=status == "system_failed",
-                       instances=[], phases=list(PHASES) if status == "completed" else [])
+                       external_interruption=status == "incomplete",
+                       instances=[], intervention={}, continuity={}, phases=phases,
+                       completed_phases=completed,
+                       failed_phase=None if status == "completed" else selected[-1],
+                       not_completed_phases=[p for p in PHASES if p not in completed])
+            row["resume_eligible"] = evidence.resume_eligible(row)
             self.write(directory / "run.json", row)
             for stream in ("requests", "events", "telemetry", "checks", "failures", "availability"):
-                self.write(directory / f"{stream}.jsonl", "")
+                self.write(directory / f"{stream}.jsonl",
+                           "".join(json.dumps(e) + "\n" for e in events) if stream == "events" else "")
             self.write(directory / "checksums.json", evidence.checksums(directory))
             return row
 
@@ -741,6 +779,49 @@ class CampaignTests(unittest.TestCase):
                     self.campaign.inspect(c.BAND, "approval")
                 self.assertEqual(self.snapshot(), before)
                 self.assertEqual(f["calls"], [])
+
+    def test_integrated_invalid_phase_records_are_rejected(self):
+        from analysis.validate_integrated_band_profile import validate
+        from benchmarks.load import integrated_band_profile_evidence as evidence
+
+        f = self.integrated_fixture()
+        path = f["final"] / "runs/run-selective/run.json"
+        original = c.read(path)
+        self.assertEqual(original["completed_phases"], [p["phase"] for p in original["phases"]])
+        self.assertEqual(original["not_completed_phases"], [])
+        for run_path in (f["prior"] / "runs/run-interrupted/run.json", path):
+            run = c.read(run_path)
+            self.assertEqual(run["run_id"], run_path.parent.name)
+            self.assertEqual(run["start"], c.read(run_path.parent / "started.json")["start"])
+            times = [run["start"]["monotonic_s"]]
+            for phase in run["phases"]:
+                times.extend([phase["start"]["monotonic_s"], phase["end"]["monotonic_s"]])
+                self.assertAlmostEqual(
+                    phase["duration_s"],
+                    phase["end"]["monotonic_s"] - phase["start"]["monotonic_s"])
+            times.append(run["end"]["monotonic_s"])
+            self.assertEqual(times, sorted(times))
+            self.assertEqual(c.read(run_path.parent / "checksums.json"),
+                             evidence.checksums(run_path.parent))
+        previous = c.read(f["prior"] / "runs/run-interrupted/run.json")
+        self.assertEqual(previous["phases"][-1]["status"], "incomplete")
+        self.assertEqual(previous["failed_phase"], previous["phases"][-1]["phase"])
+        self.assertTrue(previous["resume_eligible"])
+
+        for case in ("missing", "reordered", "string"):
+            with self.subTest(case=case):
+                run = json.loads(json.dumps(original))
+                if case == "missing":
+                    run["phases"].pop()
+                elif case == "reordered":
+                    run["phases"][0], run["phases"][1] = run["phases"][1], run["phases"][0]
+                else:
+                    run["phases"] = [p["phase"] for p in run["phases"]]
+                self.write(path, run)
+                self.write(path.parent / "checksums.json", evidence.checksums(path.parent))
+                report = validate(f["final"])
+                self.assertEqual(report["integrity"], "fail")
+                self.assertFalse(any("checksum mismatch" in e for e in report["errors"]))
 
     def test_integrated_failed_recovery_validation_does_not_publish(self):
         f = self.integrated_fixture()

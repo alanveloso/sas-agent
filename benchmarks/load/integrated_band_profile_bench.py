@@ -33,8 +33,8 @@ for _p in (str(ROOT), str(LOAD_DIR)):
 
 import httpx  # noqa: E402
 
-import lifecycle_decomp_bench as ldb  # noqa: E402
-from common import (  # noqa: E402
+from benchmarks.load import lifecycle_decomp_bench as ldb  # noqa: E402
+from benchmarks.load.common import (  # noqa: E402
     DockerRunSpec,
     build_mtls_context,
     capture_manifest,
@@ -47,7 +47,7 @@ from common import (  # noqa: E402
     wait_http_200,
     wait_thermal_gate,
 )
-from integrated_band_profile_evidence import (  # noqa: E402
+from benchmarks.load.integrated_band_profile_evidence import (  # noqa: E402
     METRIC_DEFINITIONS,
     RESUME_POLICY,
     SYSTEM_FAILURES,
@@ -70,7 +70,7 @@ from integrated_band_profile_evidence import (  # noqa: E402
     within,
     write_csv,
 )
-from integrated_band_profile_plan import (  # noqa: E402
+from benchmarks.load.integrated_band_profile_plan import (  # noqa: E402
     AGENTS,
     CONDITIONS,
     FCC_MAX_EIRP,

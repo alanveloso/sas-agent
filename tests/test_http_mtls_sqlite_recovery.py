@@ -32,7 +32,10 @@ import sys
 if str(LOAD) not in sys.path:
     sys.path.insert(0, str(LOAD))
 
-from common import (  # noqa: E402
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from benchmarks.load.common import (  # noqa: E402
     build_mtls_context,
     cert_sha256_fingerprint,
     wait_http_200,

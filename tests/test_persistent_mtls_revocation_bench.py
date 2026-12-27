@@ -20,7 +20,7 @@ for path in (ROOT, ROOT / "benchmarks" / "load"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-import persistent_mtls_revocation_bench as bench  # noqa: E402
+from benchmarks.load import persistent_mtls_revocation_bench as bench  # noqa: E402
 
 
 def connection(step: str = "first", *, new: bool = False, resumed: bool = False,
