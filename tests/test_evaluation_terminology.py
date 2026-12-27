@@ -379,8 +379,12 @@ class TLSObservationTerminologyTests(unittest.TestCase):
 
     def record(self, scenario):
         steps = {
-            "A": (("A4", "A5", "A8", "A11"), ("A5_control", "A11_control")),
-            "B": (("B6", "B10"), ("B6_control", "B12_control")),
+            "A": (("A4", "A5", "A8", "A11"),
+                  ("A5_control", "A9_control", "A11_control")),
+            "B": (("B3_register_subject", "B4_grant_subject", "B6",
+                   "B7_keepalive_subject", "B10"),
+                  ("B3_register_control", "B4_grant_control", "B6_control",
+                   "B7_keepalive_control", "B12_control")),
             "C": (("C3", "C7"), ("C4_control", "C9_control")),
         }[scenario]
         requests = []
@@ -401,9 +405,37 @@ class TLSObservationTerminologyTests(unittest.TestCase):
                     "new_handshake_observed": new,
                 }
                 obs["connection_classification"] = self.bench.classify_connection(obs, previous)
+                obs["connection_id"] = f"run/{client}/c1"
+                obs["transport_id"] = self.bench.digest(list(self.bench.endpoint_key(obs)))[:24]
+                obs["keepalive_probe"] = step.startswith("B7_keepalive_")
                 requests.append(obs)
                 previous = obs
         return {"run_id": "run", "scenario": scenario, "requests": requests}
+
+    def reconnect(self, record, step, *, resumed=False):
+        requests = record["requests"]
+        index = next(i for i, r in enumerate(requests) if r["step"] == step)
+        client = requests[index]["client"]
+        previous = next(
+            (r for r in reversed(requests[:index]) if r["client"] == client), None)
+        for offset, obs in enumerate(requests[index:]):
+            if obs["client"] != client:
+                continue
+            first = offset == 0
+            obs.update(
+                local_address=["127.0.0.1", 45000],
+                remote_address=list(obs["remote_address"]),
+                socket_inode=999,
+                connection_id=f"{client}/c2",
+                tcp_connections_started=int(first),
+                tls_handshakes_started=int(first),
+                tls_handshakes_completed=int(first),
+                new_handshake_observed=first,
+                session_resumed=resumed if first else False,
+            )
+            obs["connection_classification"] = self.bench.classify_connection(obs, previous)
+            obs["transport_id"] = self.bench.digest(list(self.bench.endpoint_key(obs)))[:24]
+            previous = obs
 
     def test_window_roles_distinguish_baseline_control_critical_and_global(self):
         expected = {
@@ -432,10 +464,22 @@ class TLSObservationTerminologyTests(unittest.TestCase):
         ):
             with self.subTest(step=step):
                 record = self.record("A")
-                obs = next(r for r in record["requests"] if r["step"] == step)
-                obs.update(tcp_connections_started=1, tls_handshakes_started=1,
-                           tls_handshakes_completed=1, socket_inode=999,
-                           connection_classification="automatic_reconnection")
+                original = self.record("A")
+                self.reconnect(record, step)
+                requests = record["requests"]
+                index = next(i for i, r in enumerate(requests) if r["step"] == step)
+                changed = requests[index]
+                self.assertEqual(changed["connection_classification"], "automatic_reconnection")
+                for i, (before, after) in enumerate(zip(original["requests"], requests)):
+                    if i < index or before["client"] != changed["client"]:
+                        self.assertEqual(after, before)
+                    elif i > index:
+                        self.assertEqual(after["connection_classification"], "reused_connection")
+                        for field in ("local_address", "remote_address", "socket_inode",
+                                      "connection_id", "transport_id"):
+                            self.assertEqual(after[field], changed[field])
+                        self.assertEqual(after["tcp_connections_started"], 0)
+                        self.assertEqual(after["tls_handshakes_started"], 0)
                 windows = self.bench.connection_windows(record)
                 for name, window in windows.items():
                     self.assertEqual(
@@ -443,6 +487,33 @@ class TLSObservationTerminologyTests(unittest.TestCase):
                         "reconnection_observed" if name in affected else "confirmed",
                         name,
                     )
+
+    def test_window_starting_on_new_connection_can_confirm_continuity(self):
+        for resumed in (False, True):
+            with self.subTest(resumed=resumed):
+                record = self.record("A")
+                self.reconnect(record, "A5", resumed=resumed)
+                windows = self.bench.connection_windows(record)
+                self.assertEqual(windows["A4_A5"]["status"], "reconnection_observed")
+                self.assertEqual(windows["A4_A11"]["status"], "reconnection_observed")
+                self.assertEqual(windows["A5_A8"]["status"], "confirmed")
+                self.assertEqual(windows["A8_A11"]["status"], "confirmed")
+                self.assertEqual(windows["A_control"]["status"], "confirmed")
+
+    def test_scenario_b_global_window_requires_registration_start(self):
+        record = self.record("B")
+        windows = self.bench.connection_windows(record)
+        self.assertEqual(
+            windows["B_global"]["request_ids"],
+            ["B3_register_subject", "B4_grant_subject", "B6",
+             "B7_keepalive_subject", "B10"])
+        self.assertEqual(windows["B_global"]["status"], "confirmed")
+        record["requests"] = [
+            r for r in record["requests"] if r["step"] != "B3_register_subject"]
+        windows = self.bench.connection_windows(record)
+        self.assertEqual(windows["B_global"]["status"], "insufficient_evidence")
+        self.assertFalse(windows["B_global"]["complete"])
+        self.assertEqual(windows["B6_B10"]["status"], "confirmed")
 
     def test_resumption_probe_records_specific_marker(self):
         from types import SimpleNamespace

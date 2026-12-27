@@ -600,11 +600,16 @@ class CampaignTests(unittest.TestCase):
         ]
         history.extend(rows)
         manifest["runs"] = [band.run_row(r) for r in rows]
+        # The collector serializes history by attempt and run directory names,
+        # independently of the experimental order preserved in manifest["runs"].
+        serialized_history = band.attempt_history(folder, plan["plan_sha256"])
+        self.assertCountEqual([r["run_id"] for r in serialized_history],
+                              [r["run_id"] for r in history])
         manifest["attempt_history"] = [
             dict(run_id=r["run_id"], repeat=r["repeat"], condition=r["condition"],
                  status=r["status"], failure_class=r["failure_class"],
                  resume_eligible=evidence.resume_eligible(r), directory=r["directory"])
-            for r in history
+            for r in serialized_history
         ]
         self.write(final / "manifest.json", manifest)
         evidence.write_csv(final / "runs.csv", manifest["runs"], band.RUN_FIELDS)
@@ -779,6 +784,42 @@ class CampaignTests(unittest.TestCase):
                     self.campaign.inspect(c.BAND, "approval")
                 self.assertEqual(self.snapshot(), before)
                 self.assertEqual(f["calls"], [])
+
+    def test_integrated_history_preserves_distinct_execution_and_storage_orders(self):
+        import csv
+        from benchmarks.load import integrated_band_profile_evidence as evidence
+
+        f = self.integrated_fixture(unfavorable=True)
+        final = f["final"]
+        manifest = c.read(final / "manifest.json")
+        self.assertEqual([r["run_id"] for r in manifest["runs"]],
+                         ["run-selective", "run-joint"])
+        expected_history = ["run-interrupted", "run-joint", "run-selective"]
+        self.assertEqual([r["run_id"] for r in manifest["attempt_history"]], expected_history)
+
+        def csv_rows(name):
+            with (final / name).open(newline="", encoding="utf-8") as fh:
+                return list(csv.DictReader(fh))
+
+        self.assertEqual([r["run_id"] for r in csv_rows("runs.csv")],
+                         ["run-selective", "run-joint"])
+        history = csv_rows("attempt_history.csv")
+        self.assertEqual([r["run_id"] for r in history], expected_history)
+        self.assertEqual(history[0]["status"], "incomplete")
+        self.assertEqual(history[0]["resume_eligible"], "True")
+        self.assertEqual(
+            [r["resume_eligible"] for r in manifest["attempt_history"]],
+            [True, False, False])
+        comparison = csv_rows("comparison.csv")
+        self.assertTrue(comparison)
+        self.assertEqual({(r["selective_run_id"], r["joint_run_id"]) for r in comparison},
+                         {("run-selective", "run-joint")})
+        runs = [c.read(final / "runs" / name / "run.json")
+                for name in ("run-selective", "run-joint")]
+        self.assertLess(runs[0]["start"]["monotonic_s"], runs[1]["start"]["monotonic_s"])
+        for directory in (f["prior"] / "runs/run-interrupted",
+                          final / "runs/run-selective", final / "runs/run-joint"):
+            self.assertEqual(c.read(directory / "checksums.json"), evidence.checksums(directory))
 
     def test_integrated_invalid_phase_records_are_rejected(self):
         from analysis.validate_integrated_band_profile import validate

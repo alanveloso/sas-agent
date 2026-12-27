@@ -92,6 +92,80 @@ class ConnectionTests(unittest.TestCase):
         second["connection_classification"] = bench.classify_connection(second, first)
         self.assertIs(bench.continuity([first, second]), False)
 
+    def test_incomplete_transport_identity_is_not_reconnection_evidence(self):
+        fields = ("server_instance", "server_generation", "socket_inode",
+                  "local_address", "remote_address")
+        for field in fields:
+            for missing_index in (0, 1):
+                for remove in (False, True):
+                    with self.subTest(field=field, missing_index=missing_index, remove=remove):
+                        requests = [self.initial(), connection("second")]
+                        requests[1]["connection_classification"] = bench.classify_connection(
+                            requests[1], requests[0])
+                        for request in requests:
+                            request["transport_id"] = bench.digest(
+                                list(bench.endpoint_key(request)))[:24]
+                        incomplete = requests[missing_index]
+                        if remove:
+                            incomplete.pop(field)
+                        else:
+                            incomplete[field] = None
+                        self.assertIsNone(bench.endpoint_key(incomplete))
+                        # Historical records may contain identifiers derived from partial data.
+                        incomplete["transport_id"] = "legacy-partial-transport"
+                        self.assertEqual(
+                            bench.classify_connection(requests[1], requests[0]),
+                            "insufficient_evidence")
+                        self.assertEqual(
+                            bench.continuity_label(bench.continuity(requests)),
+                            "insufficient_evidence")
+
+    def test_incomplete_identity_preserves_independent_reconnection_evidence(self):
+        fields = ("server_instance", "server_generation", "socket_inode",
+                  "local_address", "remote_address")
+        changes = {
+            "server_instance": {"server_instance": "another-container"},
+            "server_generation": {"server_generation": 2},
+            "tcp": {"tcp_connections_started": 1},
+            "tls": {"tls_handshakes_started": 1, "tls_handshakes_completed": 1},
+            "resumed": {
+                "tcp_connections_started": 1, "tls_handshakes_started": 1,
+                "tls_handshakes_completed": 1, "session_resumed": True,
+            },
+        }
+        for field in fields:
+            for name, change in changes.items():
+                if field in change:
+                    continue
+                for missing_index in (0, 1):
+                    with self.subTest(field=field, change=name, missing_index=missing_index):
+                        requests = [self.initial(), connection("second")]
+                        requests[missing_index][field] = None
+                        requests[1].update(change)
+                        requests[1]["connection_classification"] = bench.classify_connection(
+                            requests[1], requests[0])
+                        self.assertEqual(
+                            bench.continuity_label(bench.continuity(requests)),
+                            "reconnection_observed")
+
+    def test_actual_server_changes_break_continuity(self):
+        for field, value in (("server_instance", "another-container"),
+                             ("server_generation", 2)):
+            with self.subTest(field=field):
+                first = self.initial()
+                second = connection("second")
+                second[field] = value
+                second["connection_classification"] = bench.classify_connection(second, first)
+                self.assertNotEqual(bench.endpoint_key(first), bench.endpoint_key(second))
+                self.assertIs(bench.continuity([first, second]), False)
+                third = connection("third")
+                third[field] = value
+                third["connection_classification"] = "reused_connection"
+                first[field] = None
+                self.assertIs(bench.continuity([first, second, third]), None)
+                third[field] = "third-container" if field == "server_instance" else 3
+                self.assertIs(bench.continuity([first, second, third]), False)
+
 
 def complete_record(scenario: str) -> dict:
     steps = {
